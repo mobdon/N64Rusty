@@ -184,12 +184,14 @@ impl Menu {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use muda::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use muda::{CheckMenuItem, ContextMenu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     /// The window's menu bar and its items.
     pub struct Menu {
         _bar: muda::Menu,
+        /// The window the bar is on, to unhook from it when dropped.
+        hwnd: isize,
         open: MenuItem,
         list: MenuItem,
         mods_page: MenuItem,
@@ -208,6 +210,17 @@ mod imp {
         mods_folder: MenuItem,
     }
 
+    impl Drop for Menu {
+        fn drop(&mut self) {
+            // muda 0.17's own drop leaves its window hook in place, pointing
+            // at the freed menu; the window lives on for the next game, and
+            // its next repaint (as a game loads) then read freed memory.
+            // SAFETY: the hook was set on this window by `new`; removing it
+            // from a window that is already gone is a no-op.
+            unsafe { self._bar.detach_menu_subclass_from_hwnd(self.hwnd) }
+        }
+    }
+
     fn check(label: &str) -> CheckMenuItem {
         CheckMenuItem::new(label, true, false, None)
     }
@@ -224,6 +237,7 @@ mod imp {
             let found = mods();
             let m = Menu {
                 _bar: muda::Menu::new(),
+                hwnd: h.hwnd.get(),
                 open: MenuItem::new("Open ROM...", true, None),
                 list: MenuItem::new("All games...", true, None),
                 mods_page: MenuItem::new("Mods screen...", true, None),
