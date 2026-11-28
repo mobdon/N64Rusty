@@ -154,7 +154,7 @@ fn saved_images(sha256: &str) -> Result<Vec<(u32, Vec<u8>)>, String> {
 /// [`saved_images`] from the images folder `dir`.
 fn images_in(dir: &Path) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let mut out = Vec::new();
-    for p in sorted_entries(dir) {
+    for p in sorted_entries(dir)? {
         let stem = file_stem(&p);
         let Some(base) = stem
             .split('_')
@@ -172,16 +172,21 @@ fn images_in(dir: &Path) -> Result<Vec<(u32, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// The paths in `dir`, sorted; none when it cannot be listed.
-fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
+/// The paths in `dir`, sorted; none when it does not exist. Any other
+/// failure to list it is an error naming the folder.
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let listing_error = |e: std::io::Error| format!("listing {}: {e}", dir.display());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(listing_error(e)),
+    };
+    let mut paths = entries
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<Vec<PathBuf>, _>>()
+        .map_err(listing_error)?;
     paths.sort();
-    paths
+    Ok(paths)
 }
 
 /// The file name of `p` without its extension.
@@ -223,7 +228,7 @@ const WRITTEN: u32 = u32::MAX;
 /// what decodes as data is dropped.
 fn written_images(local: &Path) -> Result<Vec<(String, Discovery)>, String> {
     let mut out = Vec::new();
-    for path in sorted_entries(&local.join("images")) {
+    for path in sorted_entries(&local.join("images"))? {
         let Some((base, called)) = image_name(&path) else {
             eprintln!(
                 "warning: skipped {}: not named <ram>_<call>.bin in hex",
@@ -266,10 +271,13 @@ fn image_name(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// Reads a table of hex numbers, `cols` per line, from a file written by
-/// headless runs. A missing file is an empty table; `#` starts a comment.
+/// headless runs. A missing file is an empty table; one that cannot be
+/// read is an error. `#` starts a comment.
 fn read_table(path: &Path, cols: usize) -> Result<Vec<Vec<u32>>, String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(Vec::new());
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
     };
     let mut out = Vec::new();
     for line in text.lines() {
@@ -380,6 +388,9 @@ fn translate_args(args: &[String]) -> Result<TranslateArgs, String> {
                     Some(u32::from_str_radix(hex, 16).map_err(|e| format!("--code-end {v}: {e}"))?);
             }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s if rom_path.is_some() => {
+                return Err(format!("translate takes one ROM path, got {s} too"))
+            }
             s => rom_path = Some(PathBuf::from(s)),
         }
     }
@@ -658,7 +669,6 @@ struct GameCrate<'a> {
 fn write_crate(g: GameCrate) -> Result<(), String> {
     let GameCrate {
         rom,
-        img,
         local,
         out,
         runtime,
@@ -666,8 +676,7 @@ fn write_crate(g: GameCrate) -> Result<(), String> {
         found,
         overlays,
         images,
-        stale,
-        planned,
+        ..
     } = g;
     let mut failed = Vec::new();
     let mut translate_one = |f: &n64rusty_translator::Function| {
@@ -738,7 +747,6 @@ fn write_crate(g: GameCrate) -> Result<(), String> {
         ver = env!("CARGO_PKG_VERSION"),
         entry = rom.entry(),
     );
-    let mut register = String::from("/// Registers every recompiled function.\npub fn register(ctx: &mut ::n64rusty_runtime::Ctx) {\n");
     let mut deps = String::new();
     let mut changed = 0;
     for (module, body) in &files {
@@ -752,6 +760,52 @@ fn write_crate(g: GameCrate) -> Result<(), String> {
         }
         let _ = writeln!(deps, "{module} = {{ path = \"parts/{module}\" }}");
     }
+    lib.push('\n');
+    lib.push_str(&register_source(found, overlays, &image_fns));
+    write_if_changed(&src_dir.join("lib.rs"), &lib)?;
+    remove_stale(&parts_dir, &src_dir, &files);
+    let cargo = format!(
+        "{GENERATED_MARK}[package]\nname = \"n64rusty-game-{short}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nn64rusty-runtime = {{ path = {rt:?} }}\nn64rusty-runner = {{ path = {host:?} }}\n{deps}\n[profile.dev]\nopt-level = 1\n\n# Standalone: not part of the n64rusty workspace.\n[workspace]\n",
+        host = runtime.join("../runner").canonicalize().map_err(|e| format!("runner crate next to {}: {e}", runtime.display()))?.display().to_string(),
+    );
+    let main_rs = format!(
+        "// Generated by n64rusty. Do not edit; never commit.\n\nfn main() -> std::process::ExitCode {{\n    n64rusty_runner::main(n64rusty_runner::Game {{\n        register: n64rusty_game_{short}::register,\n        entry: n64rusty_game_{short}::ENTRY,\n        sha256: n64rusty_game_{short}::ROM_SHA256,\n    }})\n}}\n",
+    );
+    write_if_changed(&src_dir.join("main.rs"), &main_rs)?;
+    write_if_changed(&out.join("Cargo.toml"), &cargo)?;
+    // Generated code is never formatted: a format pass would rewrite every
+    // file and rebuild everything.
+    write_if_changed(&out.join("rustfmt.toml"), "disable_all_formatting = true\n")?;
+
+    let config = local.join("config.toml");
+    if !config.exists() {
+        write_if_changed(
+            &config,
+            "# Per-game config for this ROM, named by its SHA-256. Local only.\n#\n# Hook addresses with role names, found by us, for example:\n# [[hook]]\n# addr = 0x80001234\n# role = \"thread_create\"\n",
+        )?;
+    }
+
+    let report = report_text(&g, &failed);
+    write_if_changed(&local.join("report.txt"), &report)?;
+
+    print!("{report}");
+    println!(
+        "wrote {} ({} of {} files changed)",
+        out.display(),
+        changed,
+        files.len()
+    );
+    Ok(())
+}
+
+/// The generated `register` function: every boot-image function, each
+/// overlay with its functions, and each function from a saved image.
+fn register_source(
+    found: &Discovery,
+    overlays: &[Overlay],
+    image_fns: &[(String, u32, u32, u64)],
+) -> String {
+    let mut register = String::from("/// Registers every recompiled function.\npub fn register(ctx: &mut ::n64rusty_runtime::Ctx) {\n");
     for f in &found.functions {
         let _ = writeln!(
             register,
@@ -776,7 +830,7 @@ fn write_crate(g: GameCrate) -> Result<(), String> {
         }
         register.push_str("    ]);\n");
     }
-    for (module, addr, len, hash) in &image_fns {
+    for (module, addr, len, hash) in image_fns {
         let _ = writeln!(
             register,
             "    ctx.register_image_fn({addr:#010x}, {len:#x}, {hash:#018x}, {module}::{});",
@@ -784,31 +838,22 @@ fn write_crate(g: GameCrate) -> Result<(), String> {
         );
     }
     register.push_str("}\n");
-    lib.push('\n');
-    lib.push_str(&register);
-    write_if_changed(&src_dir.join("lib.rs"), &lib)?;
-    remove_stale(&parts_dir, &src_dir, &files);
-    let cargo = format!(
-        "{GENERATED_MARK}[package]\nname = \"n64rusty-game-{short}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nn64rusty-runtime = {{ path = {rt:?} }}\nn64rusty-runner = {{ path = {host:?} }}\n{deps}\n[profile.dev]\nopt-level = 1\n\n# Standalone: not part of the n64rusty workspace.\n[workspace]\n",
-        host = runtime.join("../runner").canonicalize().map_err(|e| format!("runner crate next to {}: {e}", runtime.display()))?.display().to_string(),
-    );
-    let main_rs = format!(
-        "// Generated by n64rusty. Do not edit; never commit.\n\nfn main() -> std::process::ExitCode {{\n    n64rusty_runner::main(n64rusty_runner::Game {{\n        register: n64rusty_game_{short}::register,\n        entry: n64rusty_game_{short}::ENTRY,\n        sha256: n64rusty_game_{short}::ROM_SHA256,\n    }})\n}}\n",
-    );
-    write_if_changed(&src_dir.join("main.rs"), &main_rs)?;
-    write_if_changed(&out.join("Cargo.toml"), &cargo)?;
-    // Generated code is never formatted: a format pass would rewrite every
-    // file and rebuild everything.
-    write_if_changed(&out.join("rustfmt.toml"), "disable_all_formatting = true\n")?;
+    register
+}
 
-    let config = local.join("config.toml");
-    if !config.exists() {
-        write_if_changed(
-            &config,
-            "# Per-game config for this ROM, named by its SHA-256. Local only.\n#\n# Hook addresses with role names, found by us, for example:\n# [[hook]]\n# addr = 0x80001234\n# role = \"thread_create\"\n",
-        )?;
-    }
-
+/// The translation report for `g`, with the functions that `failed` to
+/// translate.
+fn report_text(g: &GameCrate, failed: &[String]) -> String {
+    let GameCrate {
+        rom,
+        img,
+        names,
+        found,
+        overlays,
+        stale,
+        planned,
+        ..
+    } = *g;
     let mut report = format!(
         "rom sha256: {}\nentry: {:#010x}\nboot segment: {:#010x}..{:#010x}\ncode reached from entry ends at: {:#010x}\nfunctions: {}\njump tables: {}\nsymbols read: {}\nstale boot-image functions dropped: {}\noverlays: {} ({} from load tables, not yet seen in a run)\nnot translated: {}\n",
         rom.sha256,
@@ -831,19 +876,10 @@ fn write_crate(g: GameCrate) -> Result<(), String> {
             d.functions.len()
         );
     }
-    for f in &failed {
+    for f in failed {
         let _ = writeln!(report, "  {f}");
     }
-    write_if_changed(&local.join("report.txt"), &report)?;
-
-    print!("{report}");
-    println!(
-        "wrote {} ({} of {} files changed)",
-        out.display(),
-        changed,
-        files.len()
-    );
-    Ok(())
+    report
 }
 
 /// Drops parts for address ranges that no longer have functions, and the
@@ -980,6 +1016,30 @@ fn find_routines(
         .collect()
 }
 
+/// The length in words of the routine at word `at` of `ref_words`, which
+/// runs at most `max_len` words to the next named address. Names can be
+/// sparse: a routine also ends at its last return, the first one followed
+/// by the start of another routine that no branch before it jumps past
+/// (early returns are skipped). Padding at its end is not code, and no
+/// routine is longer than [`MAX_ROUTINE_WORDS`].
+fn routine_len(ref_words: &[u32], at: usize, max_len: usize) -> usize {
+    let mut len = max_len;
+    let mut reach = 0;
+    if let Some(k) = (0..len).find(|&k| {
+        reach = reach.max(branch_reach(ref_words[at + k], k));
+        at + k + 2 < ref_words.len()
+            && ref_words[at + k] == JR_RA
+            && k + 2 > reach
+            && starts_function(ref_words, at + k + 2)
+    }) {
+        len = len.min(k + 2);
+    }
+    while len > 0 && ref_words[at + len - 1] == 0 {
+        len -= 1;
+    }
+    len.min(MAX_ROUTINE_WORDS)
+}
+
 fn match_routines(args: &[String]) -> Result<(), String> {
     let mut paths = Vec::new();
     let mut symbols = Vec::new();
@@ -1029,24 +1089,8 @@ fn match_routines(args: &[String]) -> Result<(), String> {
             .find(|&b| b > *a)
             .unwrap_or(ref_end);
         let at = ((a - ref_base) / 4) as usize;
-        let mut len = ((next - a) / 4) as usize;
-        // Names can be sparse: a routine also ends at its last return, the
-        // first one followed by the start of another routine that no branch
-        // before it jumps past (early returns are skipped).
-        let mut reach = 0;
-        if let Some(k) = (0..len).find(|&k| {
-            reach = reach.max(branch_reach(ref_words[at + k], k));
-            at + k + 2 < ref_words.len()
-                && ref_words[at + k] == JR_RA
-                && k + 2 > reach
-                && starts_function(&ref_words, at + k + 2)
-        }) {
-            len = len.min(k + 2);
-        }
-        while len > 0 && ref_words[at + len - 1] == 0 {
-            len -= 1;
-        }
-        routines.push((*a, n.clone(), len.min(MAX_ROUTINE_WORDS)));
+        let len = routine_len(&ref_words, at, ((next - a) / 4) as usize);
+        routines.push((*a, n.clone(), len));
     }
     let mut found = find_routines(
         &ref_words,
@@ -1121,7 +1165,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("n64rusty-symbols-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("symbols.txt");
-        fs::write(&p, "bad = 0xZZ;\ntoo_big = 0x100000000;\ngood = 0x80000400; // ok\n").unwrap();
+        fs::write(
+            &p,
+            "bad = 0xZZ;\ntoo_big = 0x100000000;\ngood = 0x80000400; // ok\n",
+        )
+        .unwrap();
         let s = read_symbols(&p).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(s, vec![(0x8000_0400, "good".to_string())]);
@@ -1130,7 +1178,10 @@ mod tests {
     #[test]
     fn parse_symbol_line_reports_a_bad_address() {
         assert!(matches!(parse_symbol_line("bad = 0xZZ;"), Some(Err(_))));
-        assert!(matches!(parse_symbol_line("x = 0x100000000;"), Some(Err(_))));
+        assert!(matches!(
+            parse_symbol_line("x = 0x100000000;"),
+            Some(Err(_))
+        ));
         assert_eq!(
             parse_symbol_line("good = 0x80000400; // ok"),
             Some(Ok((0x8000_0400, "good".to_string())))
@@ -1163,12 +1214,22 @@ mod tests {
             0,
             0x27BD_FFF8,
         ];
-        let mut reach = 0;
-        let end = (0..w.len()).find(|&k| {
-            reach = reach.max(branch_reach(w[k], k));
-            k + 2 < w.len() && w[k] == 0x03E0_0008 && k + 2 > reach && starts_function(&w, k + 2)
-        });
-        assert_eq!(end, Some(4));
+        // The routine ends after the second return (word 4), not the early
+        // one at 2; its delay slot nop is trimmed as padding.
+        assert_eq!(routine_len(&w, 0, w.len()), 5);
+        // The same routine further into the words, after padding.
+        let shifted = [[0u32; 3].as_slice(), &w].concat();
+        assert_eq!(routine_len(&shifted, 3, w.len()), 5);
+        // Trailing padding is trimmed, and the cap holds.
+        assert_eq!(routine_len(&[0x2402_0001, 0, 0], 0, 3), 1);
+        assert_eq!(
+            routine_len(
+                &vec![0x2402_0001; MAX_ROUTINE_WORDS + 4],
+                0,
+                MAX_ROUTINE_WORDS + 4
+            ),
+            MAX_ROUTINE_WORDS
+        );
         // A trap (TEQI) carries no target: it does not reach past a return.
         assert_eq!(branch_reach(0x048C_0010, 0), 0);
         assert_eq!(branch_reach(0x0401_0003, 0), 5); // BGEZ +3
@@ -1235,7 +1296,12 @@ mod tests {
         );
         assert!(read_table(&p, 4).is_err());
         assert!(read_table(&dir.join("absent.txt"), 3).unwrap().is_empty());
+        // A table that exists but cannot be read is not taken as empty.
+        let unreadable = dir.join("folder").join("dma.txt");
+        fs::create_dir_all(&unreadable).unwrap();
+        let err = read_table(&unreadable, 3).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("dma.txt"), "{err}");
     }
 
     /// `addiu v0, zero, 1; jr ra; nop`: the smallest whole function.
@@ -1347,7 +1413,13 @@ mod tests {
             image_name(Path::new("i/8010ABcd_1.bin")),
             Some((0x8010_abcd, 1))
         );
-        for bad in ["8010_x.bin", "a_b_c.bin", "a_b.bin.off", "_1.bin", "a-b.bin"] {
+        for bad in [
+            "8010_x.bin",
+            "a_b_c.bin",
+            "a_b.bin.off",
+            "_1.bin",
+            "a-b.bin",
+        ] {
             assert_eq!(image_name(Path::new(bad)), None, "{bad}");
         }
     }
@@ -1359,7 +1431,11 @@ mod tests {
         let empty = check_out_dir(&dir);
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"mine\"\n").unwrap();
         let foreign = check_out_dir(&dir);
-        fs::write(dir.join("Cargo.toml"), format!("{GENERATED_MARK}[package]\n")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("{GENERATED_MARK}[package]\n"),
+        )
+        .unwrap();
         let generated = check_out_dir(&dir);
         fs::remove_file(dir.join("Cargo.toml")).unwrap();
         fs::write(dir.join("notes.txt"), "x").unwrap();
@@ -1431,6 +1507,184 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(text, "new\n");
+    }
+
+    /// Where the test ROM keeps its code: two `RETURN_ONE` functions back
+    /// to back, 12 bytes each.
+    const CODE_ROM: u32 = 0x2000;
+    const OVERLAY_RAM: u32 = 0x8030_0000;
+    const BOOT_BASE: u32 = 0x8000_0400;
+
+    /// A small big-endian ROM with only a header mark and the test code.
+    fn code_rom() -> Rom {
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        let code = be_bytes(&[RETURN_ONE, RETURN_ONE].concat());
+        bytes[CODE_ROM as usize..CODE_ROM as usize + code.len()].copy_from_slice(&code);
+        Rom::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn overlay_regions_skip_boot_copies_empty_copies_and_copies_past_the_rom() {
+        let rom = code_rom();
+        let code = (CODE_ROM, OVERLAY_RAM, 0x18);
+        let dma = [
+            code,
+            // The boot image's own bytes where the boot code put them.
+            (
+                CODE_ROM,
+                BOOT_BASE + (CODE_ROM - BOOT_SEGMENT_ROM as u32),
+                0x18,
+            ),
+            (CODE_ROM, 0x8040_0000, 0),
+            (0x8000, 0x8050_0000, 0x18),
+        ];
+        let (regions, planned) = overlay_regions(&rom, BOOT_BASE, &dma, &[]);
+        assert_eq!(regions.keys().copied().collect::<Vec<_>>(), vec![code]);
+        assert_eq!(planned, 0);
+    }
+
+    #[test]
+    fn back_to_back_overlay_copies_each_keep_their_own_functions() {
+        let rom = code_rom();
+        let first = (CODE_ROM, OVERLAY_RAM, 0xC);
+        let second = (CODE_ROM + 0xC, OVERLAY_RAM + 0xC, 0xC);
+        let regions: Regions = [(first, Vec::new()), (second, Vec::new())].into();
+        let overlays = discover_overlays(&rom, &[first, second], &regions).unwrap();
+        let addrs: Vec<_> = overlays
+            .iter()
+            .map(|(c, d)| (*c, d.functions.iter().map(|f| f.addr).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            addrs,
+            vec![
+                (first, vec![OVERLAY_RAM]),
+                (second, vec![OVERLAY_RAM + 0xC])
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_stale_drops_only_old_parts_and_old_source_files() {
+        let out = fresh_dir("remove-stale");
+        let (parts, src) = (out.join("parts"), out.join("src"));
+        for part in ["r_8000", "r_dead"] {
+            fs::create_dir_all(parts.join(part)).unwrap();
+        }
+        fs::create_dir_all(&src).unwrap();
+        for file in ["lib.rs", "main.rs", "r_8000.rs", "notes.txt"] {
+            fs::write(src.join(file), "").unwrap();
+        }
+        let files = BTreeMap::from([("r_8000".to_string(), String::new())]);
+        remove_stale(&parts, &src, &files);
+        let left = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let (parts_left, src_left) = (left(&parts), left(&src));
+        fs::remove_dir_all(&out).unwrap();
+        assert_eq!(parts_left, ["r_8000"]);
+        assert_eq!(src_left, ["lib.rs", "main.rs", "notes.txt"]);
+    }
+
+    #[test]
+    fn translate_takes_one_rom_path_and_its_options() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = translate_args(&args(&["a.z64", "--code-end", "0x80100000"])).unwrap();
+        assert_eq!(t.rom, PathBuf::from("a.z64"));
+        assert_eq!(t.code_end, Some(0x8010_0000));
+        let err = translate_args(&args(&["a.z64", "b.z64"])).err().unwrap();
+        assert!(err.contains("b.z64"), "{err}");
+        assert!(translate_args(&args(&[])).is_err());
+    }
+
+    #[test]
+    fn listing_a_file_as_a_folder_is_an_error() {
+        let dir = fresh_dir("sorted-entries-file");
+        let file = dir.join("images");
+        fs::write(&file, "").unwrap();
+        let result = sorted_entries(&file);
+        let missing = sorted_entries(&dir.join("absent"));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(result.unwrap_err().contains("images"));
+        assert_eq!(missing, Ok(Vec::new()));
+    }
+
+    /// One function each in the boot image, an overlay and a saved image.
+    fn small_discoveries() -> (Discovery, Vec<Overlay>) {
+        let one = |addr| Discovery {
+            functions: vec![n64rusty_translator::Function::new(
+                addr,
+                RETURN_ONE.to_vec(),
+            )],
+            jump_tables: 0,
+            text_end: addr + 12,
+        };
+        let overlay = ((CODE_ROM, OVERLAY_RAM, 0xC), one(OVERLAY_RAM));
+        (one(BOOT_BASE), vec![overlay])
+    }
+
+    #[test]
+    fn register_source_registers_every_function() {
+        let (found, overlays) = small_discoveries();
+        let image_fns = [("img_a".to_string(), IMAGE_BASE, 12, 0xABCD)];
+        let source = register_source(&found, &overlays, &image_fns);
+        assert!(source.starts_with("/// Registers every recompiled function.\n"));
+        for line in [
+            "    ctx.register(0x80000400, r_8000::f_80000400);",
+            "    ctx.register_overlay(0x2000, 0x80300000, 0xc, &[",
+            "        (0x80300000, ovl_0002000_80300000::f_80300000),",
+            "    ctx.register_image_fn(0x80100000, 0xc, 0x000000000000abcd, img_a::f_80100000);",
+        ] {
+            assert!(
+                source.lines().any(|l| l == line),
+                "no `{line}` in\n{source}"
+            );
+        }
+        assert!(source.ends_with("    ]);\n    ctx.register_image_fn(0x80100000, 0xc, 0x000000000000abcd, img_a::f_80100000);\n}\n"));
+    }
+
+    #[test]
+    fn report_text_counts_functions_overlays_and_failures() {
+        let rom = code_rom();
+        let (found, overlays) = small_discoveries();
+        let boot = be_bytes(&RETURN_ONE);
+        let img = Image {
+            base: BOOT_BASE,
+            bytes: &boot,
+        };
+        let g = GameCrate {
+            rom: &rom,
+            img: &img,
+            local: Path::new("local"),
+            out: Path::new("out"),
+            runtime: Path::new("runtime"),
+            names: &BTreeMap::new(),
+            found: &found,
+            overlays: &overlays,
+            images: &[],
+            stale: 2,
+            planned: 1,
+        };
+        let report = report_text(&g, &["f_80000400: bad op".to_string()]);
+        for line in [
+            "boot segment: 0x80000400..0x8000040c",
+            "functions: 1",
+            "stale boot-image functions dropped: 2",
+            "overlays: 1 (1 from load tables, not yet seen in a run)",
+            "not translated: 1",
+            "  overlay rom 0x2000 -> 0x80300000 len 0xc: 1 functions",
+            "  f_80000400: bad op",
+        ] {
+            assert!(
+                report.lines().any(|l| l == line),
+                "no `{line}` in\n{report}"
+            );
+        }
     }
 
     #[test]

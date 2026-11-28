@@ -2,6 +2,21 @@
 
 use std::io::{self, Seek, SeekFrom, Write};
 
+/// Size of the `fmt ` chunk's body for PCM.
+const FMT_CHUNK_SIZE: u32 = 16;
+/// Format 1 (PCM) and 2 channels, as two little-endian 16-bit fields.
+const PCM_STEREO: u32 = 0x0002_0001;
+/// Bytes per left/right frame: two 16-bit samples.
+const BYTES_PER_FRAME: u32 = 4;
+/// Block align (4 bytes) and bits per sample (16), as two 16-bit fields.
+const ALIGN_AND_BITS: u32 = 0x0010_0004;
+/// Where the RIFF chunk's size is in the header.
+const RIFF_SIZE_AT: u64 = 4;
+/// Where the data chunk's size is in the header.
+const DATA_SIZE_AT: u64 = 40;
+/// Header bytes after the RIFF size field, which that size counts.
+const HEADER_AFTER_RIFF_SIZE: u32 = 36;
+
 /// Writes 16-bit stereo PCM to a RIFF WAV stream. Sizes in the header are
 /// filled in by [`Wav::finish`].
 pub struct Wav<W: Write + Seek> {
@@ -14,14 +29,20 @@ impl<W: Write + Seek> Wav<W> {
     /// leave until they set the audio frequency, or one too large for the
     /// header's byte-rate field.
     pub fn new(mut w: W, rate: u32) -> io::Result<Self> {
-        if rate == 0 || rate > u32::MAX / 4 {
+        if rate == 0 || rate > u32::MAX / BYTES_PER_FRAME {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("WAV sample rate {rate} Hz is not usable"),
             ));
         }
         w.write_all(b"RIFF\0\0\0\0WAVEfmt ")?;
-        for v in [16u32, 0x0002_0001, rate, rate * 4, 0x0010_0004] {
+        for v in [
+            FMT_CHUNK_SIZE,
+            PCM_STEREO,
+            rate,
+            rate * BYTES_PER_FRAME,
+            ALIGN_AND_BITS,
+        ] {
             w.write_all(&v.to_le_bytes())?;
         }
         w.write_all(b"data\0\0\0\0")?;
@@ -42,7 +63,7 @@ impl<W: Write + Seek> Wav<W> {
         let total = u32::try_from(buf.len())
             .ok()
             .and_then(|n| n.checked_add(self.bytes))
-            .filter(|&t| t <= u32::MAX - 36)
+            .filter(|&t| t <= u32::MAX - HEADER_AFTER_RIFF_SIZE)
             .ok_or_else(|| io::Error::other("WAV recording reached its 4 GiB limit"))?;
         self.w.write_all(&buf)?;
         self.bytes = total;
@@ -51,9 +72,10 @@ impl<W: Write + Seek> Wav<W> {
 
     /// Fills in the sizes and returns the stream.
     pub fn finish(mut self) -> io::Result<W> {
-        self.w.seek(SeekFrom::Start(4))?;
-        self.w.write_all(&(36 + self.bytes).to_le_bytes())?;
-        self.w.seek(SeekFrom::Start(40))?;
+        self.w.seek(SeekFrom::Start(RIFF_SIZE_AT))?;
+        self.w
+            .write_all(&(HEADER_AFTER_RIFF_SIZE + self.bytes).to_le_bytes())?;
+        self.w.seek(SeekFrom::Start(DATA_SIZE_AT))?;
         self.w.write_all(&self.bytes.to_le_bytes())?;
         self.w.seek(SeekFrom::End(0))?;
         self.w.flush()?;

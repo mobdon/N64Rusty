@@ -14,6 +14,10 @@
 //! overrides, and returns whether it is active. A mod carries no game data:
 //! it reads what it needs from the player's own ROMs ([`Api::find_rom`]).
 
+// Clippy on Android flags `thread_local!` blocks that already use
+// `const { ... }` (its macro expands differently there): a false alarm.
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+
 use std::ffi::c_void;
 
 /// The game's machine state, handed to hooks; only valid during the call.

@@ -415,8 +415,7 @@ every 32-bit result is sign-extended, as on the VR4300.
 ### Audio
 
 `crates/audio` does on the host what the RSP audio microcode and the audio
-interface do on the console. Its interface is three calls for the system
-library overrides to make:
+interface do on the console:
 
 - `AudioRsp::run(ram, list, len)` when the game starts an audio task: runs
   the command list (ADPCM decode, resample, volume envelopes, mix,
@@ -424,14 +423,11 @@ library overrides to make:
   `AudioRsp::new()` handles the standard audio library's commands and
   `AudioRsp::n_audio()` the alternative `n_audio` library's, which adds a
   pole filter.
-- `AudioOut::set_frequency(hz)` and `AudioOut::play(ram, addr, len)` when the
-  game sets the AI frequency and queues the next AI buffer.
-
-Output goes to a WAV file (`record_wav`) and, with the `speaker` feature,
-to the default output device (`open_speaker`, through cpal; on Linux this
-needs the ALSA development package, `libasound2-dev`). `set_muted` silences
-the speakers while WAV recording carries on. Playback runs at the rate the
-game sets. Tests use synthetic command lists and only write WAV data.
+- `Wav` writes the buffers the game queues on the audio interface to a WAV
+  file, and with the `speaker` feature `Speaker` plays them on the default
+  output device (through cpal; on Linux this needs the ALSA development
+  package, `libasound2-dev`). It opens the device again when it is lost or
+  another one becomes the default. Playback runs at the rate the game sets. Tests use synthetic command lists and only write WAV data.
 
 ### Tests
 

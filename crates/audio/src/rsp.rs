@@ -19,6 +19,9 @@ use crate::synth::Streams;
 
 const DMEM: usize = 0x1000;
 const MASK: usize = DMEM - 1;
+/// The longest command list `run` walks: the most RAM a console has
+/// (8 MiB); a longer length in a task header is garbage.
+const MAX_LIST_BYTES: u32 = 0x80_0000;
 /// Bytes the third command set's DUPLICATE copies per repeat.
 const DUPLICATE_BLOCK: u16 = 128;
 
@@ -202,15 +205,23 @@ impl AudioRsp {
 
     /// Runs the `len`-byte command list at `list` in guest RAM, as the RSP
     /// does for an audio task. A command it does not implement is skipped,
-    /// with a warning naming it the first time each opcode is seen.
+    /// with a warning naming it the first time each opcode is seen. A list
+    /// longer than RAM or past the end of the address space is skipped with
+    /// a warning.
     pub fn run(&mut self, ram: &mut Memory, list: u32, len: u32) {
+        let Some(end) = list.checked_add(len).filter(|_| len <= MAX_LIST_BYTES) else {
+            eprintln!(
+                "audio: command list at {list:#010x} of {len:#x} bytes is not in RAM, skipped"
+            );
+            return;
+        };
         // A third command set (opcodes up to 0x19, fixed fields, no
         // segments) is told apart by its list: the other two stop at 0x0F.
         let third = !self.n_audio
-            && (list..list + len)
+            && (list..end)
                 .step_by(8)
                 .any(|at| third_op::ONLY.contains(&(ram.read_u32(at) >> 24)));
-        for at in (list..list + len).step_by(8) {
+        for at in (list..end).step_by(8) {
             let (w0, w1) = (ram.read_u32(at), ram.read_u32(at + 4));
             if third {
                 self.third_command(ram, w0, w1);
@@ -319,8 +330,14 @@ impl AudioRsp {
             op::INTERLEAVE => self.interleave(N_MAIN, N_DRY_LEFT, N_DRY_RIGHT, N_COUNT),
             // That game's microcode runs a biquad instead when the first
             // two coefficients are not both zero (its streams' low-pass).
+            // Without b1 (coefficients 1 and 2 both zero) it is a filter
+            // form not implemented, so the buffer is left unfiltered.
             op::POLEF if self.streams && (self.book[0], self.book[1]) != (0, 0) => {
-                self.biquad(ram, flags, N_MAIN + (lo0 & 0xFFF), a1);
+                if self.book[1] == 0 && self.book[2] == 0 {
+                    self.unknown("n_audio", w0, w1);
+                } else {
+                    self.biquad(ram, flags, N_MAIN + (lo0 & 0xFFF), a1);
+                }
             }
             op::POLEF => {
                 let buf = if w1 >> 24 == 0 { N_MAIN } else { N_MAIN2 };
@@ -540,7 +557,10 @@ impl AudioRsp {
 
     fn save(&self, ram: &mut Memory, dst: u32, at: u16, count: u16) {
         for i in 0..count {
-            ram.write_u8(dst + i as u32, self.dmem[at.wrapping_add(i) as usize & MASK]);
+            ram.write_u8(
+                dst + i as u32,
+                self.dmem[at.wrapping_add(i) as usize & MASK],
+            );
         }
     }
 
@@ -620,14 +640,8 @@ impl AudioRsp {
             let header = self.dmem[inp as usize & MASK];
             inp = inp.wrapping_add(1);
             let (shift, pred) = (header >> 4, (header & 0xF) as usize);
-            let c0: Vec<i64> = self.book[pred * 16..pred * 16 + 8]
-                .iter()
-                .map(|&c| c as i64)
-                .collect();
-            let c1: Vec<i64> = self.book[pred * 16 + 8..pred * 16 + 16]
-                .iter()
-                .map(|&c| c as i64)
-                .collect();
+            let c0: [i64; 8] = std::array::from_fn(|i| self.book[pred * 16 + i] as i64);
+            let c1: [i64; 8] = std::array::from_fn(|i| self.book[pred * 16 + 8 + i] as i64);
             for _ in 0..2 {
                 let mut r = [0i64; 8];
                 if flags & A_SMALL != 0 {
@@ -839,16 +853,11 @@ impl AudioRsp {
     fn biquad(&mut self, ram: &mut Memory, flags: u8, buf: u16, state: u32) {
         let b = [self.book[0], self.book[1]].map(i32::from);
         let a = [self.book[8], self.book[9]].map(i32::from);
-        assert!(
-            b[1] != 0 || self.book[2] != 0,
-            "biquad with no b1: a filter form not implemented"
-        );
         // Multiply and round as the vector unit does in Q15 (VMULF), in i64
         // so -1 * -1 cannot overflow, and clamped as VMULF clamps that one
         // product to 0x7FFF.
-        let q15 = |c: i32, v: i32| {
-            i32::from(clamp((i64::from(c) * i64::from(v) * 2 + 0x8000) >> 16))
-        };
+        let q15 =
+            |c: i32, v: i32| i32::from(clamp((i64::from(c) * i64::from(v) * 2 + 0x8000) >> 16));
         let (mut x, mut y) = ([0i32; 2], [0i32; 2]);
         if flags & A_INIT == 0 {
             let h = |k: u32| i32::from(ram.read_u16(state + 2 * k) as i16);
@@ -883,9 +892,9 @@ impl AudioRsp {
         state: u32,
     ) {
         let gain = gain as i64;
-        let h1: Vec<i64> = self.book[0..8].iter().map(|&c| c as i64).collect();
-        let h2: Vec<i64> = self.book[8..16].iter().map(|&c| c as i64).collect();
-        let h2g: Vec<i64> = h2.iter().map(|&c| (c * gain) >> 14).collect();
+        let h1: [i64; 8] = std::array::from_fn(|i| self.book[i] as i64);
+        let h2: [i64; 8] = std::array::from_fn(|i| self.book[8 + i] as i64);
+        let h2g = h2.map(|c| (c * gain) >> 14);
         let (mut l1, mut l2) = (0i64, 0i64);
         if flags & A_INIT == 0 {
             l1 = ram.read_u16(state + 4) as i16 as i64;
@@ -893,9 +902,8 @@ impl AudioRsp {
         }
         for f in 0..count.div_ceil(16) {
             let (src, at) = (inp.wrapping_add(16 * f), out.wrapping_add(16 * f));
-            let x: Vec<i64> = (0..8)
-                .map(|i| self.ld(src.wrapping_add(2 * i)) as i64)
-                .collect();
+            let x: [i64; 8] =
+                std::array::from_fn(|i| self.ld(src.wrapping_add(2 * i as u16)) as i64);
             for i in 0..8 {
                 let mut acc = x[i] * gain + h1[i] * l1 + h2[i] * l2;
                 for k in 0..i {
@@ -984,6 +992,31 @@ mod tests {
         rsp.st(N_MAIN, 0x4000);
         rsp.biquad(&mut ram, A_INIT, N_MAIN, 0x400);
         assert_eq!(rsp.ld(N_MAIN), 0x2000);
+    }
+
+    #[test]
+    fn a_biquad_with_no_b1_is_skipped_with_a_warning() {
+        let mut rsp = AudioRsp::n_audio_streams();
+        let mut ram = Memory::new(1 << 16);
+        rsp.book[0] = 0x4000;
+        rsp.st(N_MAIN, 0x1234);
+        let before = rsp.dmem.clone();
+        rsp.n_command(&mut ram, op(op::POLEF, A_INIT, 0), STATE);
+        assert_eq!(rsp.dmem, before);
+        assert!(rsp.warned[op::POLEF as usize]);
+    }
+
+    #[test]
+    fn command_lists_past_the_address_space_or_ram_are_skipped() {
+        let mut ram = Memory::new(1 << 16);
+        let mut rsp = AudioRsp::new();
+        // An unknown opcode at address 0 would be warned of if it ran.
+        ram.write_u32(0, op(0x10, 0, 0));
+        rsp.run(&mut ram, u32::MAX - 7, 16);
+        rsp.run(&mut ram, 0, MAX_LIST_BYTES + 8);
+        assert!(!rsp.warned[0x10]);
+        rsp.run(&mut ram, 0, 8);
+        assert!(rsp.warned[0x10], "a list in range still runs");
     }
 
     /// Game fields near the top of u16 for every DMEM address and count.

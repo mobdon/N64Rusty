@@ -30,16 +30,19 @@ const ROW_STRIDE: u32 = 0x40;
 /// Where in a stream's state block the host marks that it holds that
 /// stream's history; the game clears the block to start a stream.
 const MARK_AT: u32 = 0x43C;
-const MARK: u32 = 0x4E36_3452;
+/// The host's mark ("N64R"), a value the game would not leave there.
+const MARK: u32 = u32::from_be_bytes(*b"N64R");
 
-/// The synthesis window, from the microcode data at `data`.
-pub(crate) fn window(ram: &Memory, data: u32) -> Box<[f32; 512]> {
-    let row = |j: u32, k: u32| ram.read_u16(data + WINDOW_ROWS + j * ROW_STRIDE + 2 * k) as i16;
-    assert!(
-        row(0, 0) == 0 && row(0, 8) == i16::MAX,
-        "no synthesis window in the microcode data at {data:#010x}"
-    );
-    window_from(|j, k| row(j as u32, k as u32))
+/// The synthesis window, from the microcode data at `data`; none when that
+/// data does not hold one (its first row must start 0 and peak at 32767).
+pub(crate) fn window(ram: &Memory, data: u32) -> Option<Box<[f32; 512]>> {
+    let row = |j: u32, k: u32| {
+        let at = data
+            .wrapping_add(WINDOW_ROWS)
+            .wrapping_add(j * ROW_STRIDE + 2 * k);
+        ram.read_u16(at) as i16
+    };
+    (row(0, 0) == 0 && row(0, 8) == i16::MAX).then(|| window_from(|j, k| row(j as u32, k as u32)))
 }
 
 /// The window from rows 0 to 16 (`row(j, k)` is `D[j + 32k]` as stored).
@@ -119,6 +122,8 @@ pub(crate) struct Streams {
     synths: std::collections::HashMap<u32, Synth>,
     /// The state block command 8 named; none until it runs.
     state: Option<u32>,
+    /// A frame was skipped for want of a window, so later ones skip quietly.
+    warned_no_window: bool,
 }
 
 impl Streams {
@@ -135,9 +140,19 @@ impl Streams {
             return;
         };
         if !matches!(&self.window, Some((at, _)) if *at == data) {
-            self.window = Some((data, window(ram, data)));
+            let Some(found) = window(ram, data) else {
+                if !std::mem::replace(&mut self.warned_no_window, true) {
+                    eprintln!(
+                        "audio: no synthesis window in the microcode data at {data:#010x}, stream frames skipped"
+                    );
+                }
+                return;
+            };
+            self.window = Some((data, found));
         }
-        let d = &self.window.as_ref().unwrap().1;
+        let Some((_, d)) = &self.window else {
+            return;
+        };
         if ram.read_u32(state + MARK_AT) != MARK {
             self.synths.insert(state, Synth::new());
             ram.write_u32(state + MARK_AT, MARK);
@@ -185,7 +200,7 @@ mod tests {
         let sign = |i: usize| if (i / 64) % 2 == 1 { -1 } else { 1 };
         let stored = |i: usize| h(i) * sign(i);
         let ram = ram_with_rows(0x8000_1000, |j, k| stored(j + 32 * k));
-        let d = window(&ram, 0x8000_1000);
+        let d = window(&ram, 0x8000_1000).unwrap();
         for (i, d) in d.iter().enumerate() {
             let want = f32::from(stored(i)) / 32768.0;
             assert!((d - want).abs() < 1e-6, "D[{i}] = {d}, want {want}");
@@ -193,9 +208,27 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "no synthesis window")]
-    fn data_without_the_window_is_refused() {
-        window(&Memory::new(1 << 20), 0x8000_1000);
+    fn a_frame_without_the_window_leaves_memory_alone() {
+        const DATA: u32 = 0x8000_1000;
+        const STATE: u32 = 0x8004_0000;
+        const BUF: u32 = 0x8005_0000;
+        let mut ram = Memory::new(1 << 20);
+        ram.write_u32(BUF, 1 << 16);
+        ram.write_u32(BUF + 8, 0x1234_5678);
+        assert!(window(&ram, DATA).is_none());
+        let mut streams = Streams::default();
+        streams.set_state(STATE);
+        for _ in 0..2 {
+            streams.frame(&mut ram, DATA, BUF);
+            assert_eq!(ram.read_u32(STATE + MARK_AT), 0);
+            assert_eq!(
+                (ram.read_u32(BUF), ram.read_u32(BUF + 8)),
+                (1 << 16, 0x1234_5678)
+            );
+        }
+        assert!(streams.warned_no_window);
+        // Data whose rows wrap past the top of the address space is no panic.
+        assert!(window(&ram, 0u32.wrapping_sub(WINDOW_ROWS)).is_none());
     }
 
     #[test]
@@ -207,7 +240,7 @@ mod tests {
             (5, 0) => 16384,
             _ => 0,
         });
-        let d = window(&ram, 0x8000_1000);
+        let d = window(&ram, 0x8000_1000).unwrap();
         let mut synth = Synth::new();
         let mut s = [0.0; 32];
         s[0] = 1000.0;

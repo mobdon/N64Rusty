@@ -13,11 +13,9 @@
 //!   with [`AudioRsp::new`] for games on the standard audio library, or
 //!   [`AudioRsp::n_audio`] for games on the alternative `n_audio` library,
 //!   whose microcode has its own command layout.
-//! - [`AudioOut`] takes the finished buffers (call [`AudioOut::set_frequency`]
-//!   and [`AudioOut::play`] where the game sets the AI frequency and queues
-//!   the next AI buffer) and writes them to a WAV file and, with the
-//!   `speaker` feature, to the default output device. [`AudioOut::set_muted`]
-//!   silences the speakers.
+//! - The finished buffers the game queues on the audio interface go to a
+//!   [`Wav`] file and, with the `speaker` feature, to the default output
+//!   device through `Speaker`.
 //!
 //! Playback runs at the rate the game asks for; nothing here changes game
 //! timing.
@@ -29,7 +27,6 @@ mod rsp;
 mod synth;
 mod wav;
 
-pub use out::AudioOut;
 #[cfg(feature = "speaker")]
 pub use out::Speaker;
 pub use rsp::AudioRsp;

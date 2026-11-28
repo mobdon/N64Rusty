@@ -1,6 +1,6 @@
 //! Synthetic command lists only; nothing here plays sound.
 
-use n64rusty_audio::{AudioOut, AudioRsp, Wav};
+use n64rusty_audio::{AudioRsp, Wav};
 use n64rusty_runtime::Memory;
 
 const LIST: u32 = 0x8010_0000;
@@ -277,45 +277,6 @@ fn wav_header_and_data() {
     assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 32000);
     assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 8);
     assert_eq!(&b[44..], [1, 0, 0xFE, 0xFF, 3, 0, 0xFC, 0xFF]);
-}
-
-#[test]
-fn audio_out_records_wav_and_mute_leaves_recording() {
-    let mut ram = ram();
-    put(&mut ram, OUT, &[0x1234, -1, 5, 6]);
-    let path = std::env::temp_dir().join(format!("n64rusty-audio-test-{}.wav", std::process::id()));
-    let mut ai = AudioOut::new();
-    ai.record_wav(&path);
-    ai.set_frequency(22050);
-    ai.set_muted(true);
-    assert!(ai.muted());
-    ai.play(&ram, OUT, 8).unwrap();
-    ai.play(&ram, OUT, 4).unwrap();
-    ai.finish().unwrap();
-    let b = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 22050);
-    assert_eq!(
-        &b[44..],
-        [0x34, 0x12, 0xFF, 0xFF, 5, 0, 6, 0, 0x34, 0x12, 0xFF, 0xFF]
-    );
-}
-
-#[test]
-fn audio_out_needs_a_frequency_and_plays_whole_frames() {
-    let mut ram = ram();
-    put(&mut ram, OUT, &[1, 2, 3, 4]);
-    let path =
-        std::env::temp_dir().join(format!("n64rusty-audio-frames-{}.wav", std::process::id()));
-    let mut ai = AudioOut::new();
-    ai.record_wav(&path);
-    assert!(ai.play(&ram, OUT, 8).is_err(), "no frequency set yet");
-    ai.set_frequency(32000);
-    ai.play(&ram, OUT, 6).unwrap();
-    ai.finish().unwrap();
-    let b = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(&b[44..], [1, 0, 2, 0], "the half frame is dropped");
 }
 
 #[test]
