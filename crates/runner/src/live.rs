@@ -266,18 +266,79 @@ impl Guest for Screen {
     }
 }
 
+/// How often the speakers are checked: opened again when there were none
+/// (a headset still off at the start), when the stream failed, or when
+/// another device became the default.
+const SPEAKER_CHECK: Duration = Duration::from_secs(2);
+
+/// Where the audio buffers go: the speakers, or a stand-in in tests.
+trait Output {
+    fn push(&self, rate: u32, samples: &[i16]);
+    /// False once it should be opened again.
+    fn is_current(&self) -> bool;
+    fn name(&self) -> &str;
+}
+
+impl Output for n64rusty_audio::Speaker {
+    fn push(&self, rate: u32, samples: &[i16]) {
+        n64rusty_audio::Speaker::push(self, rate, samples);
+    }
+    fn is_current(&self) -> bool {
+        n64rusty_audio::Speaker::is_current(self)
+    }
+    fn name(&self) -> &str {
+        n64rusty_audio::Speaker::name(self)
+    }
+}
+
 /// Plays audio buffers until the game side is gone.
 fn speakers(rx: Receiver<Sound>) {
     // The speaker stream is not `Send` everywhere: it lives on this thread.
-    let speaker = match n64rusty_audio::Speaker::open() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("warning: no sound: {e}");
-            return;
+    play_sound(rx, n64rusty_audio::Speaker::open, SPEAKER_CHECK);
+}
+
+/// Sends each buffer from `rx` to the output from `open`, opened again
+/// every `check` while there is none or it is no longer current. Buffers
+/// that come while there is no output are dropped. Ends when `rx` closes.
+fn play_sound<O: Output>(
+    rx: Receiver<Sound>,
+    mut open: impl FnMut() -> Result<O, String>,
+    check: Duration,
+) {
+    let mut out: Option<O> = None;
+    let mut warned = false;
+    let mut next_check = Instant::now();
+    loop {
+        if Instant::now() >= next_check {
+            next_check = Instant::now() + check;
+            if !out.as_ref().is_some_and(O::is_current) {
+                out = None; // close the old stream before opening the new one
+                match open() {
+                    Ok(o) => {
+                        if warned {
+                            eprintln!("sound: on {}", o.name());
+                        }
+                        warned = false;
+                        out = Some(o);
+                    }
+                    Err(e) if !warned => {
+                        eprintln!("warning: no sound yet ({e}); trying again every {check:?}");
+                        warned = true;
+                    }
+                    Err(_) => {}
+                }
+            }
         }
-    };
-    for (rate, samples) in rx {
-        speaker.push(rate, &samples);
+        let wait = next_check.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok((rate, samples)) => {
+                if let Some(o) = &out {
+                    o.push(rate, &samples);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -429,6 +490,99 @@ pub fn play(
 mod tests {
     use super::*;
     use n64rusty_host::pad::button;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    /// A stand-in output: records what it is given and goes stale on demand.
+    struct FakeOut {
+        got: Rc<RefCell<Vec<i16>>>,
+        current: Rc<Cell<bool>>,
+    }
+
+    impl Output for FakeOut {
+        fn push(&self, _rate: u32, samples: &[i16]) {
+            self.got.borrow_mut().extend_from_slice(samples);
+        }
+        fn is_current(&self) -> bool {
+            self.current.get()
+        }
+        fn name(&self) -> &str {
+            "fake"
+        }
+    }
+
+    /// Feeds buffers 0, 1, 2... every 3 ms, then closes the channel. Buffer
+    /// 0 is queued before this returns, so it always comes before the
+    /// first open has a chance to succeed, however late the feeder runs.
+    fn feed(count: i16) -> (Receiver<Sound>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::sync_channel::<Sound>(8);
+        tx.send((32000, vec![0])).unwrap();
+        let feeder = std::thread::spawn(move || {
+            for i in 1..count {
+                if tx.send((32000, vec![i])).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        (rx, feeder)
+    }
+
+    #[test]
+    fn sound_starts_once_a_device_turns_up() {
+        let (rx, feeder) = feed(40);
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let opens = Cell::new(0);
+        play_sound(
+            rx,
+            || {
+                opens.set(opens.get() + 1);
+                // No device for the first two tries, as with a headset still off.
+                if opens.get() <= 2 {
+                    return Err("no audio output device".into());
+                }
+                Ok(FakeOut {
+                    got: got.clone(),
+                    current: Rc::new(Cell::new(true)),
+                })
+            },
+            Duration::from_millis(10),
+        );
+        feeder.join().unwrap();
+        let got = got.borrow();
+        assert_eq!(opens.get(), 3, "tried until it opened, then kept it");
+        assert!(
+            !got.is_empty() && got[0] > 0,
+            "early buffers dropped: {got:?}"
+        );
+        assert!(
+            got.windows(2).all(|w| w[1] == w[0] + 1),
+            "then every one, in order: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_lost_stream_is_opened_again() {
+        let (rx, feeder) = feed(40);
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let opens = Cell::new(0);
+        play_sound(
+            rx,
+            || {
+                opens.set(opens.get() + 1);
+                // The first stream is lost straight away (headset turned off).
+                let current = Rc::new(Cell::new(opens.get() > 1));
+                Ok(FakeOut {
+                    got: got.clone(),
+                    current,
+                })
+            },
+            Duration::from_millis(10),
+        );
+        feeder.join().unwrap();
+        assert_eq!(opens.get(), 2, "opened again once, then kept");
+        assert_eq!(got.borrow().last(), Some(&39), "still playing at the end");
+    }
 
     /// A stand-in for the game: retraces as fast as it can and reads the
     /// controllers after each, as a game's controller thread does.

@@ -104,6 +104,7 @@ pub use speaker::Speaker;
 #[cfg(feature = "speaker")]
 mod speaker {
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -189,6 +190,10 @@ mod speaker {
     /// Not `Send` on every platform, so keep it on the thread that made it.
     pub struct Speaker {
         queue: Arc<Mutex<Queue>>,
+        /// Set when the stream reports an error, as when the device is
+        /// unplugged or a wireless headset turns off.
+        lost: Arc<AtomicBool>,
+        name: String,
         _stream: Stream,
     }
 
@@ -200,20 +205,44 @@ mod speaker {
                 .ok_or("no audio output device")?;
             let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
             let queue = Arc::new(Mutex::new(Queue::default()));
-            let q = queue.clone();
+            let lost = Arc::new(AtomicBool::new(false));
+            let (q, l) = (queue.clone(), lost.clone());
             let sc = cfg.config();
             let stream = match cfg.sample_format() {
-                SampleFormat::F32 => build::<f32>(&dev, &sc, q),
-                SampleFormat::I16 => build::<i16>(&dev, &sc, q),
-                SampleFormat::U16 => build::<u16>(&dev, &sc, q),
+                SampleFormat::F32 => build::<f32>(&dev, &sc, q, l),
+                SampleFormat::I16 => build::<i16>(&dev, &sc, q, l),
+                SampleFormat::U16 => build::<u16>(&dev, &sc, q, l),
                 f => return Err(format!("unsupported output sample format {f}")),
             }
             .map_err(|e| e.to_string())?;
             stream.play().map_err(|e| e.to_string())?;
             Ok(Self {
                 queue,
+                lost,
+                name: dev.name().unwrap_or_default(),
                 _stream: stream,
             })
+        }
+
+        /// The output device's name.
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        /// Whether this is still a working stream on the default output
+        /// device: false after a stream error, or once another device has
+        /// become the default (a headset turned on, say), so the caller can
+        /// open the speaker again.
+        pub fn is_current(&self) -> bool {
+            if self.lost.load(Ordering::Relaxed) {
+                return false;
+            }
+            match cpal::default_host().default_output_device() {
+                None => false,
+                // A name that cannot be read is not a change: reopening on
+                // it would break the sound every check.
+                Some(d) => d.name().map_or(true, |n| n == self.name),
+            }
         }
 
         /// Queues interleaved left/right samples at `rate` Hz.
@@ -233,6 +262,7 @@ mod speaker {
         dev: &cpal::Device,
         cfg: &StreamConfig,
         q: Arc<Mutex<Queue>>,
+        lost: Arc<AtomicBool>,
     ) -> Result<Stream, cpal::BuildStreamError> {
         let (ch, rate) = (cfg.channels as usize, cfg.sample_rate.0);
         dev.build_output_stream(
@@ -252,7 +282,12 @@ mod speaker {
                     }
                 }
             },
-            |e| eprintln!("audio output error: {e}"),
+            move |e| {
+                // Once per stream: the caller opens a new one.
+                if !lost.swap(true, Ordering::Relaxed) {
+                    eprintln!("audio output error: {e}");
+                }
+            },
             None,
         )
     }
