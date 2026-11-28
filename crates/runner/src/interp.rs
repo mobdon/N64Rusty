@@ -10,10 +10,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use n64rusty_refcpu::{Cpu, Stop};
 use n64rusty_runtime::Ctx;
+
+use crate::os::{positions, with_interp};
 
 /// Interpreted functions: entry address to (start, length) of the RAM
 /// snapshot saved for it when first run. The bytes themselves go to disk
@@ -21,9 +22,56 @@ use n64rusty_runtime::Ctx;
 /// up to 8 MiB of RAM for each function.
 pub(crate) type Seen = BTreeMap<u32, (u32, usize)>;
 
-/// This run's [`Seen`]. A global because `Ctx::on_missing` is a plain
-/// `fn(&mut Ctx, u32)`.
-static SEEN: Mutex<Seen> = Mutex::new(BTreeMap::new());
+/// What the interpreter keeps for one run. It lives in that run's state
+/// (`os::Settings`) and is reached with [`with_interp`], because
+/// `Ctx::on_missing` is a plain `fn(&mut Ctx, u32)`; the next run starts
+/// from an empty one.
+#[derive(Default)]
+pub(crate) struct Interp {
+    /// The functions interpreted so far, for this run's log.
+    seen: Seen,
+    /// How the code it interprets is saved; none before [`install`].
+    saver: Option<Saver>,
+    /// `N64RUSTY_WATCH=addr` (hex): the interpreter prints each change of
+    /// the RAM word there with the instruction it noticed it before. A
+    /// debugging aid, read at [`install`].
+    watch: Option<usize>,
+    /// The watched word as last seen.
+    watched: u32,
+}
+
+/// Where the interpreter was last, for the crash report. Atomics on the run
+/// itself (see `os::positions`), not in its locked state, so the
+/// interpreter can note them on every device or TLB instruction without
+/// taking the run's lock.
+#[derive(Debug, Default)]
+pub struct Positions {
+    /// Where the interpreter last left its own RAM path (a device register,
+    /// a TLB address, a bad pointer): the instruction a crash there is at.
+    pub(crate) last_pc: AtomicU32,
+    /// The instruction at the interpreter's last TLB miss.
+    pub(crate) miss_pc: AtomicU32,
+}
+
+impl Positions {
+    /// The last position outside plain RAM and the last TLB miss.
+    pub(crate) fn get(&self) -> (u32, u32) {
+        (
+            self.last_pc.load(Ordering::Relaxed),
+            self.miss_pc.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl std::fmt::Debug for Interp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interp")
+            .field("seen", &self.seen)
+            .field("saving", &self.saver.is_some())
+            .field("watch", &self.watch)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The RAM range to save around a function, given RAM and its address.
 pub(crate) type Snapshot = Box<dyn Fn(&[u8], u32) -> Option<(u32, u32)> + Send>;
@@ -38,42 +86,67 @@ struct Saver {
     warned: bool,
 }
 
-static SAVER: Mutex<Option<Saver>> = Mutex::new(None);
-
-/// Where the interpreter last left its own RAM path (a device register, a
-/// TLB address, a bad pointer): the instruction a crash there is at.
-pub(crate) static LAST_PC: AtomicU32 = AtomicU32::new(0);
-/// The instruction at the interpreter's last TLB miss.
-pub(crate) static MISS_PC: AtomicU32 = AtomicU32::new(0);
-
-/// `N64RUSTY_WATCH=addr` (hex): the interpreter prints each change of the
-/// RAM word there with the instruction it noticed it before. A debugging aid.
-static WATCH: OnceLock<Option<usize>> = OnceLock::new();
-static WATCHED: AtomicU32 = AtomicU32::new(0);
-
-fn watch_addr() -> Option<usize> {
-    let v = std::env::var("N64RUSTY_WATCH").ok()?;
-    let a = crate::parse_hex(&v).ok()?;
-    Some((a & 0x1FFF_FFFC) as usize)
+/// MIPS opcodes (the top 6 bits of a word) and fields the interpreter
+/// decodes itself.
+mod op {
+    /// The SPECIAL opcode group, told apart by `funct` (the low 6 bits).
+    pub const SPECIAL: u32 = 0x00;
+    /// `funct` of JALR in the SPECIAL group.
+    pub const FUNCT_JALR: u32 = 0x09;
+    pub const JAL: u32 = 0x03;
+    /// Coprocessor 0, told apart by `rs`.
+    pub const COP0: u32 = 0x10;
+    /// `rs` of MFC0 in the COP0 group.
+    pub const COP0_MF: u32 = 0x00;
+    /// `rs` of MTC0 in the COP0 group.
+    pub const COP0_MT: u32 = 0x04;
+    /// `rs` of the TLB instructions (TLBR, TLBWI, TLBWR, TLBP, ERET).
+    pub const COP0_CO: u32 = 0x10;
+    pub const LB: u32 = 0x20;
+    pub const LH: u32 = 0x21;
+    pub const LW: u32 = 0x23;
+    pub const LBU: u32 = 0x24;
+    pub const LHU: u32 = 0x25;
+    pub const LWU: u32 = 0x27;
+    pub const SB: u32 = 0x28;
+    pub const SH: u32 = 0x29;
+    pub const SW: u32 = 0x2B;
+    pub const LD: u32 = 0x37;
+    pub const SD: u32 = 0x3F;
 }
 
-/// Makes `ctx` interpret calls to untranslated code. `region` gives the RAM
+/// The physical RAM word `N64RUSTY_WATCH` names, if it is set. A value that
+/// is not a hex address is reported, so the watch does not quietly do
+/// nothing.
+fn watch_addr() -> Option<usize> {
+    let v = std::env::var("N64RUSTY_WATCH").ok()?;
+    match crate::parse_hex(&v) {
+        Ok(a) => Some((a & crate::PHYS_MASK & !3) as usize),
+        Err(_) => {
+            eprintln!("warning: N64RUSTY_WATCH={v}: not a hex address");
+            None
+        }
+    }
+}
+
+/// Makes `ctx` interpret calls to untranslated code, keeping what it finds
+/// in `interp`, the run's own (see [`Interp`]). `region` gives the RAM
 /// range to save for a function it runs; the bytes are written to `images`
 /// when the function first runs, as `<start>_<entry>.bin`.
-pub(crate) fn install(ctx: &mut Ctx, region: Snapshot, images: PathBuf) {
-    *SAVER.lock().unwrap() = Some(Saver {
+pub(crate) fn install(ctx: &mut Ctx, interp: &mut Interp, region: Snapshot, images: PathBuf) {
+    interp.saver = Some(Saver {
         region,
         images,
         warned: false,
     });
-    // Saved for this game's run log only, not the one played before.
-    SEEN.lock().unwrap().clear();
+    interp.watch = watch_addr();
     ctx.on_missing = Some(run);
 }
 
-/// The functions interpreted so far, with their saved RAM ranges.
+/// The functions this thread's run interpreted so far, with their saved
+/// RAM ranges.
 pub(crate) fn seen() -> Seen {
-    SEEN.lock().unwrap().clone()
+    with_interp(|i| i.seen.clone())
 }
 
 /// Writes `bytes`, the RAM from `lo` around the function at `entry`, to
@@ -88,13 +161,12 @@ fn save_image(images: &Path, lo: u32, entry: u32, bytes: &[u8]) -> std::io::Resu
 /// Saves the RAM around `entry` as it is now, and returns the (start,
 /// length) to record. A failed write is reported once and recorded as
 /// length 0, so the run log never names an image that is not there.
-fn snapshot(ctx: &Ctx, entry: u32) -> (u32, usize) {
-    let mut saver = SAVER.lock().unwrap();
-    let Some(saver) = saver.as_mut() else {
+fn snapshot(ctx: &Ctx, saver: Option<&mut Saver>, entry: u32) -> (u32, usize) {
+    let Some(saver) = saver else {
         return (entry, 0);
     };
     let (lo, hi) = (saver.region)(ctx.mem.bytes(), entry).unwrap_or((entry, entry));
-    let at = |a: u32| (ctx.mem.kseg0(a) & 0x1FFF_FFFF) as usize;
+    let at = |a: u32| (ctx.mem.kseg0(a) & crate::PHYS_MASK) as usize;
     let bytes = ctx.mem.bytes().get(at(lo)..at(hi)).unwrap_or_default();
     if bytes.is_empty() {
         return (lo, 0);
@@ -127,15 +199,47 @@ fn store(cpu: &Cpu, c: &mut Ctx) {
     (c.r, c.hi, c.lo, c.f, c.fcr31, c.fr) = (cpu.r, cpu.hi, cpu.lo, cpu.f, cpu.fcr31, cpu.fr);
 }
 
+/// Prints a change of the watched RAM word at `at` (see [`Interp::watch`]),
+/// noticed before the instruction at `pc`, whose return address is `ra`.
+fn report_watch(ctx: &Ctx, at: usize, pc: u32, ra: u32) {
+    let now = ctx
+        .mem
+        .bytes()
+        .get(at..at + 4)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    // A lock per instruction, only while debugging with a watch.
+    let last = with_interp(|i| std::mem::replace(&mut i.watched, now.unwrap_or(0)));
+    if let Some(now) = now.filter(|&n| n != last) {
+        eprintln!("watch: {last:#010x} -> {now:#010x} before {pc:#010x} (ra {ra:#010x})");
+    }
+}
+
+/// Where `word` at `pc` calls: the target of a JAL, or of a JALR that links
+/// (with rd = 0 it is a plain jump). None for anything else.
+fn call_target(word: u32, pc: u32, cpu: &Cpu) -> Option<u32> {
+    match word >> 26 {
+        op::JAL => Some((pc & 0xF000_0000) | (word & 0x03FF_FFFF) << 2),
+        op::SPECIAL if word & 0x3F == op::FUNCT_JALR && (word >> 11) & 31 != 0 => {
+            Some(cpu.r[(word >> 21) as usize & 31] as u32)
+        }
+        _ => None,
+    }
+}
+
 fn run(ctx: &mut Ctx, entry: u32) {
     // Code `--interpret` sends here may have a translation: nothing to save.
     let translated = ctx.interpret.is_some() && ctx.has_translation(entry);
-    let mut seen = SEEN.lock().unwrap();
-    if !translated && !seen.contains_key(&entry) {
-        let saved = snapshot(ctx, entry);
-        seen.insert(entry, saved);
+    let (first, watch) = with_interp(|i| (!translated && !i.seen.contains_key(&entry), i.watch));
+    if first {
+        // The image is written with the run's lock released: the saver is
+        // taken out for it and put back.
+        let mut saver = with_interp(|i| i.saver.take());
+        let saved = snapshot(ctx, saver.as_mut(), entry);
+        with_interp(|i| {
+            i.saver = saver;
+            i.seen.insert(entry, saved);
+        });
     }
-    drop(seen);
     let mut cpu = Cpu::new(Vec::new());
     load(&mut cpu, ctx);
     // The function is done when it returns to its caller.
@@ -156,7 +260,7 @@ fn run(ctx: &mut Ctx, entry: u32) {
                 // Code in a page not loaded yet: the game's refill routine
                 // loads it, as on a TLB miss.
                 store(&cpu, ctx);
-                MISS_PC.store(pc, Ordering::Relaxed);
+                positions().miss_pc.store(pc, Ordering::Relaxed);
                 ctx.tlb_miss(pc);
                 load(&mut cpu, ctx);
             }
@@ -181,29 +285,10 @@ fn run(ctx: &mut Ctx, entry: u32) {
             Ok(w) => w,
             Err(_) => ctx.mem.read_u32(pc),
         };
-        if let Some(at) = *WATCH.get_or_init(watch_addr) {
-            let now = ctx
-                .mem
-                .bytes()
-                .get(at..at + 4)
-                .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
-            let last = WATCHED.swap(now.unwrap_or(0), Ordering::Relaxed);
-            if now.is_some_and(|n| n != last) {
-                eprintln!(
-                    "watch: {last:#010x} -> {:#010x} before {pc:#010x} (ra {:#010x})",
-                    now.unwrap(),
-                    cpu.r[31] as u32
-                );
-            }
+        if let Some(at) = watch {
+            report_watch(ctx, at, pc, cpu.r[31] as u32);
         }
-        let target = match word >> 26 {
-            3 => Some((pc & 0xF000_0000) | (word & 0x03FF_FFFF) << 2),
-            // JALR links into rd: with rd = 0 it is a plain jump.
-            0 if word & 0x3F == 9 && (word >> 11) & 31 != 0 => {
-                Some(cpu.r[(word >> 21) as usize & 31] as u32)
-            }
-            _ => None,
-        };
+        let target = call_target(word, pc, &cpu);
         // Calls into translated code are charged by `Ctx::call`, except a
         // call back to `entry` (recursion under `--interpret`), which stays
         // here.
@@ -216,7 +301,7 @@ fn run(ctx: &mut Ctx, entry: u32) {
             if let Stop::BadAccess { addr, .. } = e {
                 if ctx.unmapped(addr) {
                     store(&cpu, ctx);
-                    MISS_PC.store(cpu.pc, Ordering::Relaxed);
+                    positions().miss_pc.store(cpu.pc, Ordering::Relaxed);
                     let mapped = ctx.tlb_miss(addr);
                     known = u32::MAX;
                     load(&mut cpu, ctx);
@@ -253,7 +338,7 @@ fn run(ctx: &mut Ctx, entry: u32) {
 /// whether it did.
 fn outside(cpu: &mut Cpu, ctx: &mut Ctx, word: u32) -> bool {
     // A crash from here reports this instruction and its registers.
-    LAST_PC.store(cpu.pc, Ordering::Relaxed);
+    positions().last_pc.store(cpu.pc, Ordering::Relaxed);
     store(cpu, ctx);
     let (rs, rt, rd) = (
         (word >> 21) & 31,
@@ -264,31 +349,38 @@ fn outside(cpu: &mut Cpu, ctx: &mut Ctx, word: u32) -> bool {
     let t = cpu.r[rt];
     let sx = |v: u32| v as i32 as i64 as u64;
     let v = match word >> 26 {
-        0x10 if rs == 0 => ctx.mfc0(rd),
-        0x10 if rs == 4 => {
+        op::COP0 if rs == op::COP0_MF => ctx.mfc0(rd),
+        op::COP0 if rs == op::COP0_MT => {
             ctx.mtc0(rd, t);
             return true;
         }
-        0x10 if rs == 0x10 => {
+        op::COP0 if rs == op::COP0_CO => {
             store(cpu, ctx);
             ctx.tlb(word & 0x3F);
             load(cpu, ctx);
             return true;
         }
-        0x20 => ctx.mem.read_u8(ea) as i8 as i64 as u64,
-        0x24 => u64::from(ctx.mem.read_u8(ea)),
-        0x21 => ctx.mem.read_u16(ea) as i16 as i64 as u64,
-        0x25 => u64::from(ctx.mem.read_u16(ea)),
-        0x23 => sx(ctx.mem.read_u32(ea)),
-        0x27 => u64::from(ctx.mem.read_u32(ea)),
-        0x37 => ctx.mem.read_u64(ea),
-        0x28 | 0x29 | 0x2B | 0x3F => {
-            match word >> 26 {
-                0x28 => ctx.mem.write_u8(ea, t as u8),
-                0x29 => ctx.mem.write_u16(ea, t as u16),
-                0x2B => ctx.mem.write_u32(ea, t as u32),
-                _ => ctx.mem.write_u64(ea, t),
-            }
+        op::LB => ctx.mem.read_u8(ea) as i8 as i64 as u64,
+        op::LBU => u64::from(ctx.mem.read_u8(ea)),
+        op::LH => ctx.mem.read_u16(ea) as i16 as i64 as u64,
+        op::LHU => u64::from(ctx.mem.read_u16(ea)),
+        op::LW => sx(ctx.mem.read_u32(ea)),
+        op::LWU => u64::from(ctx.mem.read_u32(ea)),
+        op::LD => ctx.mem.read_u64(ea),
+        op::SB => {
+            ctx.mem.write_u8(ea, t as u8);
+            return true;
+        }
+        op::SH => {
+            ctx.mem.write_u16(ea, t as u16);
+            return true;
+        }
+        op::SW => {
+            ctx.mem.write_u32(ea, t as u32);
+            return true;
+        }
+        op::SD => {
+            ctx.mem.write_u64(ea, t);
             return true;
         }
         _ => return false,
@@ -304,9 +396,33 @@ mod tests {
     use super::*;
     use n64rusty_runtime::{sx32, Memory};
 
-    /// The tests share the installed snapshot rule and the saved snapshots:
-    /// one at a time.
-    static ONE: Mutex<()> = Mutex::new(());
+    /// Starts a run of its own on this test's thread, with `ctx` its
+    /// context, interpreting untranslated code (see [`install`]).
+    fn start(ctx: &mut Ctx, region: Snapshot, images: PathBuf) {
+        let mut settings = crate::os::Settings::default();
+        install(ctx, &mut settings.interp, region, images);
+        crate::os::tests::enter_settings(settings, ctx);
+    }
+
+    /// A caller: addiu sp,sp,-8; sw ra,0(sp); jal 0x80002000; nop;
+    /// lw ra,0(sp); addiu v0,v0,1; jr ra; addiu sp,sp,8
+    const CALLS_0X80002000: [u32; 8] = [
+        0x27BD_FFF8,
+        0xAFBF_0000,
+        0x0C00_0800,
+        0,
+        0x8FBF_0000,
+        0x2442_0001,
+        0x03E0_0008,
+        0x27BD_0008,
+    ];
+
+    /// Writes the code words `code` to RAM from `at`.
+    fn write_code(ctx: &mut Ctx, at: u32, code: &[u32]) {
+        for (k, w) in code.iter().enumerate() {
+            ctx.mem.write_u32(at + 4 * k as u32, *w);
+        }
+    }
 
     /// An empty folder for one test's saved images.
     fn images_dir(test: &str) -> PathBuf {
@@ -318,7 +434,6 @@ mod tests {
 
     #[test]
     fn each_function_is_saved_as_it_was_when_first_run() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         const BLOB: u32 = 0x8000_4000;
         const BLOB_END: u32 = BLOB + 0x20;
         let images = images_dir("first-run");
@@ -327,7 +442,7 @@ mod tests {
         for f in [BLOB, BLOB + 0x10] {
             ctx.mem.write_u32(f, 0x03E0_0008);
         }
-        install(
+        start(
             &mut ctx,
             Box::new(|_, _| Some((BLOB, BLOB_END))),
             images.clone(),
@@ -359,13 +474,12 @@ mod tests {
 
     #[test]
     fn a_failed_save_records_nothing_to_translate() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = Ctx::new(Memory::new(0x10000));
         ctx.mem.write_u32(0x8000_4000, 0x03E0_0008);
         // A file where the folder should be: the write fails.
         let images = images_dir("failed-save");
         std::fs::write(&images, b"not a folder").unwrap();
-        install(&mut ctx, Box::new(|_, a| Some((a, a + 32))), images.clone());
+        start(&mut ctx, Box::new(|_, a| Some((a, a + 32))), images.clone());
         ctx.r[31] = sx32(0x8000_0F00);
         ctx.call(0x8000_4000);
         assert_eq!(
@@ -378,31 +492,16 @@ mod tests {
 
     #[test]
     fn untranslated_code_runs_and_calls_translated_code() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         fn translated(c: &mut Ctx) {
             c.r[2] = 41;
         }
         let mut ctx = Ctx::new(Memory::new(0x10000));
-        // addiu sp,sp,-8; sw ra,0(sp); jal 0x80002000; nop;
-        // lw ra,0(sp); addiu v0,v0,1; jr ra; addiu sp,sp,8
-        let code = [
-            0x27BD_FFF8u32,
-            0xAFBF_0000,
-            0x0C00_0800,
-            0,
-            0x8FBF_0000,
-            0x2442_0001,
-            0x03E0_0008,
-            0x27BD_0008,
-        ];
-        for (k, w) in code.iter().enumerate() {
-            ctx.mem.write_u32(0x8000_1000 + 4 * k as u32, *w);
-        }
+        write_code(&mut ctx, 0x8000_1000, &CALLS_0X80002000);
         ctx.register(0x8000_2000, translated);
-        install(
+        start(
             &mut ctx,
             Box::new(|_, a| Some((a, a + 32))),
-            images_dir("other"),
+            images_dir("calls-translated"),
         );
         ctx.r[29] = sx32(0x8000_8000);
         ctx.r[31] = sx32(0x8000_0F00);
@@ -414,26 +513,11 @@ mod tests {
 
     #[test]
     fn calls_into_saved_image_code_run_its_translation() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         fn translated(c: &mut Ctx) {
             c.r[2] = 41;
         }
         let mut ctx = Ctx::new(Memory::new(0x10000));
-        // addiu sp,sp,-8; sw ra,0(sp); jal 0x80002000; nop;
-        // lw ra,0(sp); addiu v0,v0,1; jr ra; addiu sp,sp,8
-        let code = [
-            0x27BD_FFF8u32,
-            0xAFBF_0000,
-            0x0C00_0800,
-            0,
-            0x8FBF_0000,
-            0x2442_0001,
-            0x03E0_0008,
-            0x27BD_0008,
-        ];
-        for (k, w) in code.iter().enumerate() {
-            ctx.mem.write_u32(0x8000_3000 + 4 * k as u32, *w);
-        }
+        write_code(&mut ctx, 0x8000_3000, &CALLS_0X80002000);
         // The callee's bytes (jr ra; nop) would leave v0 alone if run raw.
         ctx.mem.write_u32(0x8000_2000, 0x03E0_0008);
         let bytes = [0x03, 0xE0, 0x00, 0x08, 0, 0, 0, 0];
@@ -443,12 +527,10 @@ mod tests {
             n64rusty_runtime::code_hash(&bytes),
             translated,
         );
-        // The same snapshot rule as the other test: they run in parallel and
-        // share the installed rule.
-        install(
+        start(
             &mut ctx,
             Box::new(|_, a| Some((a, a + 32))),
-            images_dir("other"),
+            images_dir("image-translation"),
         );
         ctx.r[29] = sx32(0x8000_8000);
         ctx.r[31] = sx32(0x8000_0F00);
@@ -458,21 +540,110 @@ mod tests {
 
     #[test]
     fn cop0_moves_go_through_the_runtime() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = Ctx::new(Memory::new(0x10000));
         // mtc0 a0,Status; mfc0 v0,Status; jr ra; nop
-        let code = [0x4084_6000u32, 0x4002_6000, 0x03E0_0008, 0];
-        for (k, w) in code.iter().enumerate() {
-            ctx.mem.write_u32(0x8000_3000 + 4 * k as u32, *w);
-        }
-        install(
+        write_code(
+            &mut ctx,
+            0x8000_3000,
+            &[0x4084_6000, 0x4002_6000, 0x03E0_0008, 0],
+        );
+        start(
             &mut ctx,
             Box::new(|_, a| Some((a, a + 32))),
-            images_dir("other"),
+            images_dir("cop0"),
         );
         ctx.r[4] = 0x1234;
         ctx.r[31] = sx32(0x8000_0F00);
         ctx.call(0x8000_3000);
         assert_eq!(ctx.r[2], 0x1234);
+    }
+
+    /// Calls `code`, written at 0x80003000, through the interpreter with
+    /// t9 pointing at an untranslated `jr ra; nop` at 0x80003100. Returns
+    /// the calls charged.
+    fn calls_charged(test: &str, code: &[u32]) -> u64 {
+        let mut ctx = Ctx::new(Memory::new(0x10000));
+        write_code(&mut ctx, 0x8000_3000, code);
+        write_code(&mut ctx, 0x8000_3100, &[0x03E0_0008, 0]);
+        start(
+            &mut ctx,
+            Box::new(|_, a| Some((a, a + 32))),
+            images_dir(test),
+        );
+        ctx.r[25] = sx32(0x8000_3100);
+        ctx.r[29] = sx32(0x8000_8000);
+        ctx.r[31] = sx32(0x8000_0F00);
+        let before = ctx.calls;
+        ctx.call(0x8000_3000);
+        ctx.calls - before
+    }
+
+    #[test]
+    fn a_jalr_that_links_is_a_call_and_one_into_zero_is_a_jump() {
+        // A function that only returns.
+        let none = calls_charged("jalr-none", &[0x03E0_0008, 0]);
+        // jalr zero,t9; nop: a tail jump.
+        let jump = calls_charged("jalr-jump", &[0x0320_0009, 0]);
+        // addiu sp,sp,-8; sw ra,0(sp); jalr ra,t9; nop; lw ra,0(sp);
+        // jr ra; addiu sp,sp,8
+        let call = calls_charged(
+            "jalr-call",
+            &[
+                0x27BD_FFF8,
+                0xAFBF_0000,
+                0x0320_F809,
+                0,
+                0x8FBF_0000,
+                0x03E0_0008,
+                0x27BD_0008,
+            ],
+        );
+        assert_eq!(jump, none, "a jump is not charged as a call");
+        assert_eq!(call, none + 1, "a linking jalr is");
+    }
+
+    #[test]
+    #[should_panic(expected = "interpreting untranslated code from 0x80003000")]
+    fn an_instruction_nothing_can_run_stops_the_run() {
+        let mut ctx = Ctx::new(Memory::new(0x10000));
+        // Opcode 0x3B is reserved on the console's CPU.
+        write_code(&mut ctx, 0x8000_3000, &[0xEC00_0000, 0x03E0_0008, 0]);
+        start(
+            &mut ctx,
+            Box::new(|_, a| Some((a, a + 12))),
+            images_dir("reserved"),
+        );
+        ctx.r[31] = sx32(0x8000_0F00);
+        ctx.call(0x8000_3000);
+    }
+
+    #[test]
+    fn each_run_keeps_its_own_interpreter_state() {
+        let images = images_dir("two-runs");
+        // The first run interprets a COP0 move at 0x80003000.
+        let mut first = Ctx::new(Memory::new(0x10000));
+        // mtc0 a0,Status; jr ra; nop
+        write_code(&mut first, 0x8000_3000, &[0x4084_6000, 0x03E0_0008, 0]);
+        start(
+            &mut first,
+            Box::new(|_, a| Some((a, a + 12))),
+            images.clone(),
+        );
+        first.r[31] = sx32(0x8000_0F00);
+        first.call(0x8000_3000);
+        positions().miss_pc.store(0x8000_3004, Ordering::Relaxed);
+        assert_eq!(seen().keys().copied().collect::<Vec<_>>(), [0x8000_3000]);
+        assert_eq!(positions().get(), (0x8000_3000, 0x8000_3004));
+        // The next run on the same thread starts from nothing.
+        let mut next = Ctx::new(Memory::new(0x10000));
+        next.mem.write_u32(0x8000_4000, 0x03E0_0008);
+        start(&mut next, Box::new(|_, a| Some((a, a + 8))), images.clone());
+        assert!(seen().is_empty());
+        assert_eq!(positions().get(), (0, 0));
+        next.r[31] = sx32(0x8000_0F00);
+        next.call(0x8000_4000);
+        assert_eq!(seen().keys().copied().collect::<Vec<_>>(), [0x8000_4000]);
+        assert_eq!(positions().get().0, 0, "plain RAM only");
+        std::fs::remove_dir_all(images).unwrap();
     }
 }

@@ -25,7 +25,9 @@ use std::process::ExitCode;
 use n64rusty_host::launcher::Page;
 use n64rusty_host::one_window::Next;
 use n64rusty_rom::{signature, Rom};
-use n64rusty_runner::{main_args_with_start_screen, os, read_names, routine_list, Game, ROM_EXTENSIONS};
+use n64rusty_runner::{
+    main_args_with_start_screen, os, read_names, routine_list, Game, ROM_EXTENSIONS,
+};
 
 /// Files built into the player (see build.rs): fingerprints and routine
 /// lists for games the fingerprints alone cannot set up.
@@ -166,7 +168,10 @@ fn play(args: &mut Vec<String>, dir: &Path, plain: bool) -> ExitCode {
             return play_on(args, dir, true);
         }
         let remembered = recent.into_iter().next();
-        let Some(rom) = remembered.or_else(|| find_rom(dir)).or_else(pick_rom) else {
+        let Some(rom) = remembered
+            .or_else(|| find_rom(dir))
+            .or_else(n64rusty_host::launcher::open_rom)
+        else {
             eprintln!(
                 "No ROM given. Drop your .z64, .n64 or .v64 file on this program, or put it in {}",
                 dir.display()
@@ -277,15 +282,20 @@ fn only_a_file_that_is_not_a_rom_is_called_one() {
     assert!(told.contains("typo.map"));
 }
 
+/// The smallest cartridge a ROM reads as: big-endian magic, zeros.
+#[cfg(test)]
+fn zero_cart() -> Vec<u8> {
+    let mut cart = vec![0u8; 0x101000];
+    cart[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    cart
+}
+
 #[test]
 fn a_bad_symbols_path_for_a_real_rom_is_not_called_a_bad_rom() {
     let dir = std::env::temp_dir().join(format!("n64rusty-bad-symbols-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // The smallest cartridge a ROM reads as: big-endian magic, zeros.
-    let mut cart = vec![0u8; 0x101000];
-    cart[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
     let rom = dir.join("game.z64");
-    std::fs::write(&rom, &cart).unwrap();
+    std::fs::write(&rom, zero_cart()).unwrap();
     let missing = dir.join("typo.map");
     let mut args = vec![
         rom.display().to_string(),
@@ -323,8 +333,12 @@ fn played(args: &mut Vec<String>, dir: &Path, plain: bool) -> Result<ExitCode, C
     // Remembered once it is known to be a ROM the player can set up.
     if plain {
         let rom = std::path::absolute(&args[0]).unwrap_or_else(|_| PathBuf::from(&args[0]));
-        let list = std::fs::read_to_string(&recent).unwrap_or_default();
-        let _ = std::fs::write(&recent, remember(&rom.display().to_string(), &list));
+        match read_or_empty(&recent) {
+            Ok(list) => {
+                let _ = std::fs::write(&recent, remember(&rom.display().to_string(), &list));
+            }
+            Err(e) => eprintln!("warning: {} not updated: {e}", recent.display()),
+        }
     }
     if !args.iter().any(|a| a == "--local") {
         args.extend(["--local".into(), local.display().to_string()]);
@@ -344,9 +358,12 @@ fn played(args: &mut Vec<String>, dir: &Path, plain: bool) -> Result<ExitCode, C
     // without them; menu choices saved there go back to the defaults once.
     if let Some(run) = built::get(&format!("games/{}/run.toml", rom.sha256)) {
         let path = used.join("run.toml");
-        let have = std::fs::read_to_string(&path).unwrap_or_default();
-        if !have.contains(HUD_KEY) {
-            let _ = std::fs::write(&path, run);
+        match read_or_empty(&path) {
+            Ok(have) if !have.contains(HUD_KEY) => {
+                let _ = std::fs::write(&path, run);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("warning: {} not updated: {e}", path.display()),
         }
     }
     if !used.join("run.toml").exists() && !args.iter().any(|a| a == "--run") {
@@ -369,52 +386,77 @@ fn played(args: &mut Vec<String>, dir: &Path, plain: bool) -> Result<ExitCode, C
     Ok(main_args_with_start_screen(game, std::mem::take(args)))
 }
 
+/// The text of `path`, or empty when there is no such file. Any other error
+/// (locked, not UTF-8) is returned, so a file that is then written back is
+/// never replaced by one built from nothing.
+fn read_or_empty(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
+}
+
+/// An I/O error `e` on `path`, with the path.
+fn path_error(path: &Path, e: std::io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+
 /// Makes sure the game has a routine list: from `--symbols` maps (also
 /// adding their fingerprints to `routines.txt`), or found with the
 /// fingerprints when there is none yet.
 fn routines(args: &[String], dir: &Path, rom: &Rom, local: &Path) -> Result<(), CannotPlay> {
-    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    std::fs::create_dir_all(local).map_err(|e| err(local, e))?;
+    std::fs::create_dir_all(local).map_err(|e| path_error(local, e))?;
     let config = local.join("config.toml");
     let prints = dir.join("routines.txt");
-    let code = signature::words(rom.boot_segment());
     let maps: Vec<PathBuf> = args
         .windows(2)
         .filter(|w| w[0] == "--symbols")
         .map(|w| PathBuf::from(&w[1]))
         .collect();
     if !maps.is_empty() {
-        let names = list_from_maps(&maps, &config)?;
-        println!("wrote the routine list to {}", config.display());
-        let wanted = read_names(std::slice::from_ref(&config))?
-            .into_values()
-            .collect();
-        let mut lines: BTreeSet<String> = std::fs::read_to_string(&prints)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        lines.extend(
-            signature::make(&code, rom.entry(), &names, &wanted)
-                .lines()
-                .map(str::to_string),
-        );
-        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(&prints, text).map_err(|e| err(&prints, e))?;
-        return Ok(());
+        return Ok(from_maps(&maps, &config, &prints, rom)?);
     }
-    let have = std::fs::read_to_string(&config).ok();
+    let have = match std::fs::read_to_string(&config) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(path_error(&config, e).into()),
+    };
     if let Some(list) = built::get(&format!("games/{}/config.toml", rom.sha256)) {
         // Also replaces a list an older player found by fingerprint.
         if !have.is_some_and(|h| h.starts_with(FROM_MAP)) {
-            return std::fs::write(&config, list).map_err(|e| err(&config, e).into());
+            return std::fs::write(&config, list).map_err(|e| path_error(&config, e).into());
         }
         return Ok(());
     }
     if have.is_some() {
         return Ok(());
     }
-    let known = std::fs::read_to_string(&prints).unwrap_or_default()
+    from_fingerprints(&config, &prints, rom)
+}
+
+/// Writes the routine list `config` from the symbol `maps` and adds their
+/// routines' fingerprints to `prints`, keeping the ones it has.
+fn from_maps(maps: &[PathBuf], config: &Path, prints: &Path, rom: &Rom) -> Result<(), String> {
+    let old = read_or_empty(prints).map_err(|e| path_error(prints, e))?;
+    let names = list_from_maps(maps, config)?;
+    println!("wrote the routine list to {}", config.display());
+    let wanted = read_names(&[config.to_path_buf()])?.into_values().collect();
+    let code = signature::words(rom.boot_segment());
+    let mut lines: BTreeSet<String> = old.lines().map(str::to_string).collect();
+    lines.extend(
+        signature::make(&code, rom.entry(), &names, &wanted)
+            .lines()
+            .map(str::to_string),
+    );
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(prints, text).map_err(|e| path_error(prints, e))
+}
+
+/// Finds the game's system routines with the fingerprints in `prints` and
+/// the built-in ones, and writes them as the routine list `config`.
+fn from_fingerprints(config: &Path, prints: &Path, rom: &Rom) -> Result<(), CannotPlay> {
+    let code = signature::words(rom.boot_segment());
+    let known = read_or_empty(prints).map_err(|e| path_error(prints, e))?
         + "\n"
         + built::get("routines.txt").unwrap_or_default();
     let found = signature::find(&known, &code, rom.entry());
@@ -436,7 +478,7 @@ fn routines(args: &[String], dir: &Path, rom: &Rom, local: &Path) -> Result<(), 
         .iter()
         .map(|(a, n)| format!("{n} = {a:#010x}\n"))
         .collect();
-    std::fs::write(&config, list).map_err(|e| err(&config, e).into())
+    std::fs::write(config, list).map_err(|e| path_error(config, e).into())
 }
 
 /// Writes `config` with the routines named in the symbol `maps` and returns
@@ -455,6 +497,73 @@ fn list_from_maps(maps: &[PathBuf], config: &Path) -> Result<BTreeMap<u32, Strin
     std::fs::write(config, format!("{FROM_MAP}\n{routines}"))
         .map_err(|e| format!("{}: {e}", config.display()))?;
     Ok(names)
+}
+
+#[cfg(test)]
+mod routines_tests {
+    use super::*;
+
+    /// A fresh player folder for one test, its game folder and the zero ROM.
+    fn set_up(test: &str) -> (PathBuf, PathBuf, Rom) {
+        let dir = std::env::temp_dir().join(format!("n64rusty-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rom = Rom::from_bytes(zero_cart()).unwrap();
+        (dir.clone(), dir.join("games").join(&rom.sha256), rom)
+    }
+
+    #[test]
+    fn a_rom_no_fingerprint_matches_is_not_set_up_and_gets_no_list() {
+        let (dir, local, rom) = set_up("no-match");
+        let e = routines(&[], &dir, &rom, &local).unwrap_err();
+        let written = local.join("config.toml").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(e, CannotPlay::NotSetUp(_)), "{e:?}");
+        assert!(!written);
+    }
+
+    #[test]
+    fn a_routine_list_the_game_has_is_kept() {
+        const LIST: &str = "osCreateThread = 0x80001000\n";
+        let (dir, local, rom) = set_up("kept-list");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("config.toml"), LIST).unwrap();
+        routines(&[], &dir, &rom, &local).unwrap();
+        let kept = std::fs::read_to_string(local.join("config.toml")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, LIST);
+    }
+
+    #[test]
+    fn a_symbols_run_adds_to_the_fingerprints_it_has() {
+        const OLD: &str = "an older fingerprint line";
+        let (dir, local, rom) = set_up("adds-prints");
+        std::fs::write(dir.join("routines.txt"), format!("{OLD}\n")).unwrap();
+        let map = dir.join("game.map");
+        std::fs::write(&map, "osCreateThread = 0x80001000;\n").unwrap();
+        let args = ["--symbols".to_string(), map.display().to_string()];
+        routines(&args, &dir, &rom, &local).unwrap();
+        let prints = std::fs::read_to_string(dir.join("routines.txt")).unwrap();
+        let list = std::fs::read_to_string(local.join("config.toml")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(prints.lines().any(|l| l == OLD), "{prints}");
+        assert!(list.starts_with(FROM_MAP), "{list}");
+    }
+
+    #[test]
+    fn fingerprints_that_cannot_be_read_are_left_alone() {
+        const NOT_UTF8: [u8; 2] = [0xFF, 0xFE];
+        let (dir, local, rom) = set_up("unreadable-prints");
+        std::fs::write(dir.join("routines.txt"), NOT_UTF8).unwrap();
+        let map = dir.join("game.map");
+        std::fs::write(&map, "osCreateThread = 0x80001000;\n").unwrap();
+        let args = ["--symbols".to_string(), map.display().to_string()];
+        let e = routines(&args, &dir, &rom, &local).unwrap_err();
+        let prints = std::fs::read(dir.join("routines.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(e.to_string().contains("routines.txt"), "{e}");
+        assert_eq!(prints, NOT_UTF8);
+    }
 }
 
 #[cfg(test)]
@@ -570,17 +679,4 @@ fn every_rom_in_the_folder_is_found() {
         .collect();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(names, ["a.n64", "b.Z64", "c.v64"]);
-}
-
-#[cfg(windows)]
-fn pick_rom() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Pick your N64 ROM")
-        .add_filter("N64 ROM", &ROM_EXTENSIONS)
-        .pick_file()
-}
-
-#[cfg(not(windows))]
-fn pick_rom() -> Option<PathBuf> {
-    None
 }

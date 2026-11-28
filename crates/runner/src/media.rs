@@ -26,14 +26,24 @@ const TASK_AUDIO: u32 = 2;
 const TASK_JPEG: u32 = 4;
 /// Offset of `OSTask.t.data_ptr`: the display list or audio command list.
 const TASK_DATA_PTR: u32 = 0x30;
+/// Offset of `OSTask.t.data_size`.
+const TASK_DATA_SIZE: u32 = 0x34;
 /// Offset of the microcode data pointer in the task.
 const TASK_UCODE_DATA: u32 = 0x18;
+/// The address bits the RSP's DMA engine sees (16 MiB of RAM).
+const SP_ADDR_MASK: u32 = 0x00FF_FFFF;
+/// Bytes of microcode data searched for its name.
+const UCODE_NAME_SEARCH: usize = 0x800;
+/// The audio interface's length register takes 18 bits, in 8-byte steps.
+const AI_LEN_MASK: u32 = 0x3_FFF8;
 
 /// The name a microcode carries in its data at `data` ("RSP ... ucode"
 /// text), if there is one in its first 2 KiB.
 fn ucode_name(mem: &n64rusty_runtime::Memory, data: u32) -> Option<String> {
-    let at = (mem.kseg0(data) & 0x00FF_FFFF) as usize;
-    let d = mem.bytes().get(at..(at + 0x800).min(mem.bytes().len()))?;
+    let at = (mem.kseg0(data) & SP_ADDR_MASK) as usize;
+    let d = mem
+        .bytes()
+        .get(at..(at + UCODE_NAME_SEARCH).min(mem.bytes().len()))?;
     let k = d.windows(4).position(|w| w == b"RSP ")?;
     let text: String = d[k..]
         .iter()
@@ -42,8 +52,6 @@ fn ucode_name(mem: &n64rusty_runtime::Memory, data: u32) -> Option<String> {
         .collect();
     Some(text.trim_end().to_string())
 }
-/// Offset of `OSTask.t.data_size`.
-const TASK_DATA_SIZE: u32 = 0x34;
 
 /// The default devices: graphics and audio interpreters, optional PNG
 /// capture and WAV recording, one controller with nothing pressed.
@@ -65,6 +73,8 @@ pub struct Media {
     /// Set when the audio interpreter stopped on a command it lacks; audio
     /// tasks are skipped from then on so the game keeps running.
     audio_failed: Option<String>,
+    /// Set when the WAV recording failed: only the recording stops.
+    recording_failed: Option<String>,
     gfx: Interpreter,
     capture: Option<PathBuf>,
     every: u64,
@@ -124,10 +134,13 @@ pub(crate) fn profile_every<T: std::str::FromStr + Ord + From<u8>>() -> Option<T
 }
 
 /// Whole left/right frames of the big-endian 16-bit samples in the audio
-/// buffer of `len` bytes at `addr`.
+/// buffer of `len` bytes at `addr`. The address and length come from the
+/// game: both are cut as the audio interface cuts them (8-byte aligned, at
+/// most 18 bits of length).
 pub(crate) fn samples(ctx: &Ctx, addr: u32, len: u32) -> Vec<i16> {
-    (0..(len & !3) / 2)
-        .map(|i| ctx.mem.read_u16(addr + 2 * i) as i16)
+    let addr = addr & !7;
+    (0..(len & AI_LEN_MASK) / 2)
+        .map(|i| ctx.mem.read_u16(addr.wrapping_add(2 * i)) as i16)
         .collect()
 }
 
@@ -234,6 +247,7 @@ impl Media {
             audio_tasks: 0,
             audio_buffers: 0,
             audio_failed: None,
+            recording_failed: None,
             gfx: Interpreter::new(),
             capture,
             every: every.max(1),
@@ -472,57 +486,49 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_default()
 }
 
-impl Devices for Media {
-    fn rsp_task(&mut self, ctx: &mut Ctx, task: u32) {
-        let kind = ctx.mem.read_u32(task);
-        if kind == TASK_AUDIO {
-            if self.audio_failed.is_some() {
-                return;
-            }
-            self.audio_tasks += 1;
-            let list = ctx.mem.read_u32(task + TASK_DATA_PTR);
-            let len = ctx.mem.read_u32(task + TASK_DATA_SIZE);
-            self.sound
-                .set_microcode_data(ctx.mem.read_u32(task + TASK_UCODE_DATA));
-            let (sound, mem) = (&mut self.sound, &mut ctx.mem);
-            let t0 = Instant::now();
-            if let Err(e) = panic::catch_unwind(AssertUnwindSafe(|| sound.run(mem, list, len))) {
-                // The task's microcode name and first commands, to tell
-                // which command set the game uses.
-                let data = ctx.mem.read_u32(task + TASK_UCODE_DATA);
-                let name = ucode_name(&ctx.mem, data).unwrap_or_default();
-                let words: Vec<String> = (0..len.min(64) / 4)
-                    .map(|k| format!("{:08x}", ctx.mem.read_u32(list + 4 * k)))
-                    .collect();
-                self.audio_failed = Some(format!(
-                    "{}\n    task {task:#010x}, microcode data {data:#010x} {name:?}, \
-                     list {list:#010x} ({len} bytes): {}",
-                    panic_text(&*e),
-                    words.join(" ")
-                ));
-            }
-            if let Some(p) = &mut self.profile {
-                p.audio_us += t0.elapsed().as_micros() as u64;
-            }
+impl Media {
+    /// Runs the audio task at `task`, unless an earlier one stopped audio.
+    fn run_audio_task(&mut self, ctx: &mut Ctx, task: u32) {
+        if self.audio_failed.is_some() {
             return;
         }
-        if kind == TASK_JPEG {
-            let data = ctx.mem.read_u32(task + TASK_DATA_PTR);
-            if data != 0 {
-                crate::jpeg::run(&mut ctx.mem, data, self.game_ram);
-            }
-            return;
+        self.audio_tasks += 1;
+        let list = ctx.mem.read_u32(task + TASK_DATA_PTR);
+        let len = ctx.mem.read_u32(task + TASK_DATA_SIZE);
+        self.sound
+            .set_microcode_data(ctx.mem.read_u32(task + TASK_UCODE_DATA));
+        let (sound, mem) = (&mut self.sound, &mut ctx.mem);
+        let t0 = Instant::now();
+        if let Err(e) = panic::catch_unwind(AssertUnwindSafe(|| sound.run(mem, list, len))) {
+            // The task's microcode name and first commands, to tell
+            // which command set the game uses.
+            let data = ctx.mem.read_u32(task + TASK_UCODE_DATA);
+            let name = ucode_name(&ctx.mem, data).unwrap_or_default();
+            let words: Vec<String> = (0..len.min(64) / 4)
+                .map(|k| format!("{:08x}", ctx.mem.read_u32(list + 4 * k)))
+                .collect();
+            self.audio_failed = Some(format!(
+                "{}\n    task {task:#010x}, microcode data {data:#010x} {name:?}, \
+                 list {list:#010x} ({len} bytes): {}",
+                panic_text(&*e),
+                words.join(" ")
+            ));
         }
-        if kind != TASK_GFX {
-            return;
+        if let Some(p) = &mut self.profile {
+            p.audio_us += t0.elapsed().as_micros() as u64;
         }
+    }
+
+    /// Runs the graphics task at `task` through the display-list
+    /// interpreter, reading drawn images back on the GPU.
+    fn run_gfx_task(&mut self, ctx: &mut Ctx, task: u32) {
         self.tasks += 1;
         let dl = ctx.mem.read_u32(task + TASK_DATA_PTR);
         self.last_dl = dl;
         // The microcode names itself in its data: the command set follows.
         let data = ctx.mem.read_u32(task + TASK_UCODE_DATA);
         self.gfx
-            .set_microcode_data(Some(ctx.mem.kseg0(data) & 0x00FF_FFFF));
+            .set_microcode_data(Some(ctx.mem.kseg0(data) & SP_ADDR_MASK));
         // A panic inside the interpreter counts as an error for that task;
         // the game keeps running.
         let (gfx, bytes) = (&mut self.gfx, ctx.mem.bytes_mut());
@@ -548,6 +554,22 @@ impl Devices for Media {
             self.first_error.get_or_insert(e);
         }
     }
+}
+
+impl Devices for Media {
+    fn rsp_task(&mut self, ctx: &mut Ctx, task: u32) {
+        match ctx.mem.read_u32(task) {
+            TASK_AUDIO => self.run_audio_task(ctx, task),
+            TASK_JPEG => {
+                let data = ctx.mem.read_u32(task + TASK_DATA_PTR);
+                if data != 0 {
+                    crate::jpeg::run(&mut ctx.mem, data, self.game_ram);
+                }
+            }
+            TASK_GFX => self.run_gfx_task(ctx, task),
+            _ => {}
+        }
+    }
 
     fn audio(&mut self, ctx: &Ctx, addr: u32, len: u32) {
         self.audio_buffers += 1;
@@ -568,8 +590,8 @@ impl Devices for Media {
             self.wav.as_mut().map_or(Ok(()), |w| w.write(&samples))
         })();
         if let Err(e) = result {
-            self.audio_failed
-                .get_or_insert_with(|| format!("recording: {e}"));
+            self.recording_failed
+                .get_or_insert_with(|| format!("{}: {e}", path.display()));
             self.wav_path = None;
         }
     }
@@ -642,6 +664,9 @@ impl Devices for Media {
         ));
         if let Some(e) = &self.audio_failed {
             s.push_str(&format!("  audio stopped: {e}\n"));
+        }
+        if let Some(e) = &self.recording_failed {
+            s.push_str(&format!("  recording stopped: {e}\n"));
         }
         if let Some(Err(e)) = self.wav.take().map(|w| w.finish()) {
             s.push_str(&format!("  recording not finished: {e}\n"));
@@ -718,6 +743,33 @@ mod tests {
             "the header and the one buffer after the rate"
         );
         assert_eq!(wav[44..46], 0x1111u16.to_le_bytes());
+    }
+
+    #[test]
+    fn a_failed_recording_stops_only_the_recording() {
+        const TASK: u32 = 0x8000_0200;
+        let path = std::env::temp_dir()
+            .join(format!("n64rusty-no-such-folder-{}", std::process::id()))
+            .join("out.wav");
+        let mut c = Ctx::new(n64rusty_runtime::Memory::new(0x1000));
+        // An audio task with an empty command list.
+        c.mem.write_u32(TASK, TASK_AUDIO);
+        c.mem.write_u32(TASK + TASK_DATA_PTR, 0x8000_0400);
+        let mut m = Media::new(None, 60, Some(path), false, None);
+        m.audio_rate(32000);
+        m.audio(&c, 0x8000_0100, 8);
+        assert!(m.recording_failed.is_some());
+        m.rsp_task(&mut c, TASK);
+        assert_eq!(m.audio_tasks, 1, "audio still runs");
+        assert_eq!(m.audio_failed, None);
+        assert!(m.summary().contains("recording stopped"));
+    }
+
+    #[test]
+    fn an_audio_buffer_is_cut_as_the_interface_cuts_it() {
+        let c = Ctx::new(n64rusty_runtime::Memory::new(0x8_0000));
+        let got = samples(&c, 0x8000_0001, u32::MAX);
+        assert_eq!(got.len(), (AI_LEN_MASK / 2) as usize);
     }
 
     #[test]

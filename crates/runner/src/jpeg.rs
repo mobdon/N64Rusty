@@ -44,6 +44,7 @@ pub fn run(mem: &mut Memory, data: u32, game_ram: usize) {
         .iter()
         .map(|&t| std::array::from_fn(|i| f32::from(mem.read_u16(t + 2 * i as u32))))
         .collect();
+    let cos = cos_table();
     let luma = if mode == 0 { 2 } else { 4 };
     let stride = BLOCK_BYTES * (luma + 2);
     if !fits_in_ram(ram_len, addr, count, stride) {
@@ -60,7 +61,7 @@ pub fn run(mem: &mut Memory, data: u32, game_ram: usize) {
                 c[n] = f32::from(m.read_u16(base + BLOCK_BYTES * k + 2 * i as u32) as i16)
                     * q[table][i];
             }
-            idct(&c)
+            idct(&c, &cos)
         };
         let ys: Vec<[f32; 64]> = (0..luma).map(|k| block(mem, k, 0)).collect();
         let (cb, cr) = (block(mem, luma, 1), block(mem, luma + 1, 2));
@@ -95,11 +96,13 @@ fn fits_in_ram(ram_len: usize, addr: u32, count: u32, stride: u32) -> bool {
     end <= ram_len as u64
 }
 
-/// Inverse DCT of one 8x8 block (natural order), level-shifted: luma comes
-/// out as 0..255, chroma centred on 0.
-fn idct(c: &[f32; 64]) -> [f32; 64] {
+/// The scaled cosines of the 8x8 inverse DCT, by position and frequency.
+type CosTable = [[f32; 8]; 8];
+
+/// Works out the [`CosTable`], once per task rather than once per block.
+fn cos_table() -> CosTable {
     use std::f32::consts::PI;
-    let cos: [[f32; 8]; 8] = std::array::from_fn(|x| {
+    std::array::from_fn(|x| {
         std::array::from_fn(|u| {
             let s = if u == 0 {
                 std::f32::consts::FRAC_1_SQRT_2
@@ -108,7 +111,12 @@ fn idct(c: &[f32; 64]) -> [f32; 64] {
             };
             s * ((2 * x + 1) as f32 * u as f32 * PI / 16.0).cos() / 2.0
         })
-    });
+    })
+}
+
+/// Inverse DCT of one 8x8 block (natural order), level-shifted: luma comes
+/// out as 0..255, chroma centred on 0.
+fn idct(c: &[f32; 64], cos: &CosTable) -> [f32; 64] {
     std::array::from_fn(|i| {
         let (y, x) = (i / 8, i % 8);
         let mut sum = 0.0;
@@ -146,6 +154,34 @@ mod tests {
         run(&mut mem, data, crate::RAM_SIZE);
         assert_eq!(mem.read_u16(buf), 0x8421); // grey: 16 in each channel
         assert_eq!(mem.read_u16(buf + 2 * 15), 0xFFFF); // white, top right
+    }
+
+    #[test]
+    fn mode_0_decodes_16x8_pixels_per_two_luma_blocks() {
+        const GREY: u16 = 0x8421;
+        const WHITE: u16 = 0xFFFF;
+        let mut mem = Memory::new(0x10000);
+        let (data, buf, q) = (0x8000_0000, 0x8000_1000, 0x8000_0100);
+        mem.write_u32(data, buf & PHYS_MASK);
+        mem.write_u32(data + 4, 2);
+        mem.write_u32(data + 8, 0);
+        for k in 0..3 {
+            mem.write_u32(data + 12 + 4 * k, q & PHYS_MASK);
+        }
+        for i in 0..64 {
+            mem.write_u16(q + 2 * i, 2);
+        }
+        // The first macroblock's two luma blocks white, the second's grey.
+        for k in 0..2 {
+            mem.write_u16(buf + BLOCK_BYTES * k, 512);
+        }
+        run(&mut mem, data, crate::RAM_SIZE);
+        assert_eq!(mem.read_u16(buf), WHITE, "top left");
+        assert_eq!(mem.read_u16(buf + 2 * (7 * 16 + 15)), WHITE, "row 8's last");
+        // Two luma and two chroma blocks to a macroblock.
+        let next = buf + 4 * BLOCK_BYTES;
+        assert_eq!(mem.read_u16(next), GREY, "the next macroblock");
+        assert_eq!(mem.read_u16(next + 2 * (7 * 16 + 15)), GREY);
     }
 
     #[test]

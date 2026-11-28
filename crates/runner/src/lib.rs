@@ -7,6 +7,10 @@
 //! routines can be replaced one at a time. Nothing is drawn, no window is
 //! opened and no sound is played.
 
+// Clippy on Android flags `thread_local!` blocks that already use
+// `const { ... }` (its macro expands differently there): a false alarm.
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+
 pub mod devices;
 mod interp;
 mod jpeg;
@@ -44,14 +48,18 @@ pub const RAM_SIZE: usize = 0x40_0000;
 /// RAM size with the Expansion Pak (`--expansion`).
 pub const RAM_SIZE_EXPANDED: usize = 0x80_0000;
 
+/// The exit code for a command line, ROM, save or config the runner refuses.
+pub(crate) const USAGE_ERROR: u8 = 2;
+/// Retraces a headless run plays when `--frames` does not say.
+const HEADLESS_FRAMES: u64 = 600;
+
 /// The physical address bits of a KSEG0/KSEG1 address.
 pub(crate) const PHYS_MASK: u32 = 0x1FFF_FFFF;
 /// Bytes of RSP memory (DMEM and IMEM).
 const SP_MEM_SIZE: usize = 0x2000;
 /// The largest cartridge ROM: 64 MiB.
 const MAX_ROM_SIZE: u64 = 0x400_0000;
-/// File extensions of ROM files (big-endian, little-endian, byte-swapped).
-pub const ROM_EXTENSIONS: [&str; 3] = ["z64", "n64", "v64"];
+pub use n64rusty_host::ROM_EXTENSIONS;
 
 /// Where the boot code leaves its boot information in low RAM for the
 /// system library (`osTvType`, `osRomBase`, `osResetType`, `osCicId`,
@@ -155,6 +163,52 @@ pub fn read_names(paths: &[PathBuf]) -> Result<BTreeMap<u32, String>, String> {
     Ok(out)
 }
 
+/// Per-game config values (`name = 0xVALUE`) the runner reads by name, not
+/// as routine addresses.
+const SETTINGS: [&str; 6] = [
+    "eeprom",
+    READBACK_FRAMES,
+    N_AUDIO_STREAMS,
+    "thread_status",
+    "int_mask",
+    "rumble",
+];
+
+/// The per-game config values in `paths` (see [`SETTINGS`]), by name. They
+/// are kept apart from [`read_names`], which keys by value: two settings
+/// with one value would otherwise lose one. A setting whose value is not
+/// hex fails with its file and line, as a dropped `eeprom` loses the
+/// game's saves.
+fn read_settings(paths: &[PathBuf]) -> Result<BTreeMap<String, u32>, String> {
+    let mut out = BTreeMap::new();
+    for p in paths {
+        let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split("//").next().unwrap_or("").trim();
+            let Some((name, rest)) = line.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if !SETTINGS.contains(&name) {
+                continue;
+            }
+            let v = rest.trim().trim_end_matches(';').trim();
+            let Some(value) = v
+                .strip_prefix("0x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+            else {
+                return Err(format!(
+                    "{}:{}: {name} = {v}: not a hex value like 0x200",
+                    p.display(),
+                    n + 1
+                ));
+            };
+            out.entry(name.to_string()).or_insert(value);
+        }
+    }
+    Ok(out)
+}
+
 /// The lines of a per-game `config.toml` that keep, from symbol maps, only
 /// the routines the runner replaces or looks for: `name = 0xADDR`.
 pub fn routine_list(names: &BTreeMap<u32, String>) -> String {
@@ -207,8 +261,14 @@ fn record_run(
     seen: &interp::Seen,
 ) -> std::io::Result<()> {
     use std::collections::BTreeSet;
-    let read = |name: &str| std::fs::read_to_string(local.join(name)).unwrap_or_default();
-    let mut lines: BTreeSet<String> = read("dma.txt").lines().map(str::to_string).collect();
+    // Both are read before anything is written: a log that cannot be read
+    // (not UTF-8, locked) is left alone instead of being rewritten empty.
+    let read = |name: &str| match std::fs::read_to_string(local.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    };
+    let old_missing = read("missing.txt")?;
+    let mut lines: BTreeSet<String> = read("dma.txt")?.lines().map(str::to_string).collect();
     for (rom, ram, len) in dma {
         lines.insert(format!("{rom:#010x} {ram:#010x} {len:#x}"));
     }
@@ -239,8 +299,7 @@ fn record_run(
         new_missing.push(format!("{addr:#010x} {written:#010x} {lo:#010x} {len:#x}"));
     }
     if !new_missing.is_empty() {
-        let mut missing: BTreeSet<String> =
-            read("missing.txt").lines().map(str::to_string).collect();
+        let mut missing: BTreeSet<String> = old_missing.lines().map(str::to_string).collect();
         missing.extend(new_missing);
         let text: String = missing
             .iter()
@@ -268,9 +327,10 @@ fn missing_source(
     // The copy must still be what is there: the game may have
     // written other code over it since (unpacking, for example).
     let still_there = |r: u32, ram: u32| {
+        // The find below keeps addr >= ram; guest values wrap, never panic.
         let (at, from) = (
-            (addr & 0x1FFF_FFFC) as usize,
-            (r + (addr & !3) - ram) as usize,
+            (addr & PHYS_MASK & !3) as usize,
+            r.wrapping_add((addr & !3).wrapping_sub(ram)) as usize,
         );
         let n = 16.min(ram_now.len().saturating_sub(at));
         rom.get(from..from + n)
@@ -359,12 +419,10 @@ fn written_code(ram: &[u8], rom: &[u8], entry: u32, addr: u32) -> Option<(u32, u
     Some((base | lo as u32, base | hi as u32))
 }
 
-static NAMES: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
-/// The ROM file this run plays, for [`find_rom`].
+/// The ROM file this run plays, for [`find_rom`]. A global because the mod
+/// API's `find_rom` and `switch_game` are plain `extern "C"` functions, and
+/// a mod may call them from its install, before the run's state exists.
 static ROM_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// Whether this run plays in a window, which ends the game when a mod asks
-/// for another one; a headless run stops itself.
-static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Another ROM the player owns, by the SHA-256 of its big-endian bytes, in
 /// big-endian order: for mods that use a second game's data. Looks in the
@@ -403,17 +461,17 @@ pub fn find_rom_path(sha256: &str) -> Option<(PathBuf, Vec<u8>)> {
     None
 }
 
-/// Text describing the state at a panic: recent calls and registers.
-pub fn crash_report(ctx: &Ctx) -> String {
-    let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+/// Text describing the state at a panic: recent calls and registers, with
+/// the run's routine `names` and its interpreter positions (the last one
+/// outside plain RAM, the last TLB miss).
+pub fn crash_report(ctx: &Ctx, names: &BTreeMap<u32, String>, (pc, miss_pc): (u32, u32)) -> String {
     let mut out = format!(
         "after {} calls, depth {}\nrecent calls (oldest first):\n",
         ctx.calls, ctx.depth
     );
     for a in ctx.recent_calls() {
-        out.push_str(&format!("  {}\n", label(&names, a)));
+        out.push_str(&format!("  {}\n", label(names, a)));
     }
-    let pc = interp::LAST_PC.load(std::sync::atomic::Ordering::Relaxed);
     if pc != 0 {
         out.push_str(&format!(
             "interpreter last outside plain RAM at {pc:#010x}\n"
@@ -422,8 +480,7 @@ pub fn crash_report(ctx: &Ctx) -> String {
     if ctx.tlb_refill != 0 {
         out.push_str(&format!(
             "last TLB miss at {:#010x}, interpreter then at {:#010x}\n",
-            ctx.cop0[8],
-            interp::MISS_PC.load(std::sync::atomic::Ordering::Relaxed)
+            ctx.cop0[8], miss_pc
         ));
     }
     out.push_str("registers:\n");
@@ -552,6 +609,10 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
     while let Some(arg) = it.next() {
         let flag = arg.as_str();
         if !flag.starts_with("--") {
+            if a.rom_path.is_some() {
+                eprintln!("error: more than one ROM given");
+                return Err(ExitCode::from(USAGE_ERROR));
+            }
             a.rom_path = Some(PathBuf::from(arg));
             continue;
         }
@@ -573,7 +634,7 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
         }
         let Some(v) = it.next() else {
             eprintln!("error: {flag} needs a value");
-            return Err(ExitCode::from(2));
+            return Err(ExitCode::from(USAGE_ERROR));
         };
         let number = || v.parse::<u64>().ok();
         match flag {
@@ -587,10 +648,10 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
                     .map_err(|e| e.to_string())
                     .and_then(|t| os::parse_pokes(&t))
                 {
-                    Ok(p) => a.pokes = p,
+                    Ok(p) => a.pokes.extend(p),
                     Err(e) => {
                         eprintln!("error: poke script {v}: {e}");
-                        return Err(ExitCode::from(2));
+                        return Err(ExitCode::from(USAGE_ERROR));
                     }
                 }
             }
@@ -599,7 +660,7 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
                 Ok(f) => a.hash_out = Some(f),
                 Err(e) => {
                     eprintln!("error: {v}: {e}");
-                    return Err(ExitCode::from(2));
+                    return Err(ExitCode::from(USAGE_ERROR));
                 }
             },
             "--interpret" => {
@@ -609,7 +670,7 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
                 });
                 let Some(range) = range.filter(|(lo, hi)| lo < hi) else {
                     eprintln!("error: --interpret needs a hex range like 80000400-80100000");
-                    return Err(ExitCode::from(2));
+                    return Err(ExitCode::from(USAGE_ERROR));
                 };
                 a.interpret = Some(range);
             }
@@ -618,7 +679,7 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
             "--frames" | "--capture-every" | "--capture-scale" => {
                 let Some(n) = number() else {
                     eprintln!("error: {flag} needs a number, not {v:?}");
-                    return Err(ExitCode::from(2));
+                    return Err(ExitCode::from(USAGE_ERROR));
                 };
                 match flag {
                     "--frames" => a.frames = Some(n),
@@ -628,7 +689,7 @@ fn parse_args(args: &[String]) -> Result<Args, ExitCode> {
             }
             _ => {
                 eprintln!("error: unknown option {flag}");
-                return Err(ExitCode::from(2));
+                return Err(ExitCode::from(USAGE_ERROR));
             }
         }
     }
@@ -687,36 +748,17 @@ fn run_args(
         eprintln!(
             "usage: <game> <rom> [--symbols file]... [--config file] [--frames n] [--local dir] [--capture dir] [--capture-every n] [--capture-scale n] [--capture-wide] [--capture-between] [--wav file] [--input script] [--poke script] [--ram-out file] [--hash-out file] [--interpret lo-hi] [--expansion] [--save file] [--window] [--run run.toml]"
         );
-        return ExitCode::from(2);
+        return ExitCode::from(USAGE_ERROR);
     };
-    let rom = match std::fs::read(&rom_path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| Rom::from_bytes(b).map_err(|e| e.to_string()))
-    {
+    let rom = match load_rom(&rom_path, &game) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: {}: {e}", rom_path.display());
-            return ExitCode::from(2);
-        }
+        Err(e) => return refuse(&e),
     };
-    *ROM_PATH.lock().unwrap() = Some(rom_path.clone());
-    if rom.sha256 != game.sha256 {
-        eprintln!(
-            "error: this build was generated from ROM {}, but {} is {}",
-            game.sha256,
-            rom_path.display(),
-            rom.sha256
-        );
-        return ExitCode::from(2);
-    }
     // The per-game config sits next to the generated crate by default.
     // Headless runs take only its widescreen HUD areas, for captures.
     let run_config = run_config.or_else(|| Some(local.join("run.toml")).filter(|p| p.exists()));
     let mut run_config = match run_config.map(|p| n64rusty_host::RunConfig::load(&p)) {
-        Some(Err(e)) => {
-            eprintln!("error: run config {e}");
-            return ExitCode::from(2);
-        }
+        Some(Err(e)) => return refuse(&format!("run config {e}")),
         Some(Ok(c)) => c,
         None => n64rusty_host::RunConfig::default(),
     };
@@ -725,48 +767,32 @@ fn run_args(
     // report is still printed.
     let frames = frames
         .or(run_config.frames.take().filter(|_| window))
-        .unwrap_or(if window { u64::MAX } else { 600 });
+        .unwrap_or(if window { u64::MAX } else { HEADLESS_FRAMES });
     let default_config = local.join("config.toml");
     if default_config.exists() {
         symbols.push(default_config);
     }
-    let save = match save.or_else(|| window.then(|| local.join("save.sra"))) {
-        Some(p) => match save::Save::open(&p) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: save file {}: {e}", p.display());
-                return ExitCode::from(2);
-            }
-        },
-        None => save::Save::in_memory(),
-    };
     let names = match read_names(&symbols) {
         Ok(n) => n,
-        Err(e) => {
-            eprintln!("error: cannot read {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return refuse(&format!("cannot read {e}")),
+    };
+    let config = match read_settings(&symbols) {
+        Ok(c) => c,
+        Err(e) => return refuse(&e),
     };
     let by_name: BTreeMap<String, u32> = names.iter().map(|(a, n)| (n.clone(), *a)).collect();
-    let mut save = save;
-    // A game with a cartridge EEPROM says so in its config, with the size
-    // in bytes: `eeprom = 0x200` (4 Kbit) or `0x800` (16 Kbit).
-    if let Some(&size) = by_name.get("eeprom") {
-        if let Err(e) = save.set_eeprom(size as usize) {
-            eprintln!("error: config: {e}");
-            return ExitCode::from(2);
-        }
-    }
+    let save_path = save.or_else(|| window.then(|| local.join("save.sra")));
+    let save = match open_save(save_path, config.get("eeprom").copied()) {
+        Ok(s) => s,
+        Err(e) => return refuse(&e),
+    };
 
     let libs = mods::load();
     let game_ram = game_ram(expansion);
     let mod_ram = if libs.is_empty() { 0 } else { MOD_RAM };
     let mut ctx = match boot(&rom, &game, game_ram, mod_ram) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: {}: {e}", rom_path.display());
-            return ExitCode::from(2);
-        }
+        Err(e) => return refuse(&format!("{}: {e}", rom_path.display())),
     };
     let mut cart = rom.bytes().to_vec();
     // Only the copy the mods may patch is kept for the run.
@@ -782,16 +808,23 @@ fn run_args(
     let mut settings = os::Settings {
         pokes,
         hash_out: hash_out.map(std::io::BufWriter::new),
+        window: window && !run_config.headless,
         ..os::Settings::default()
     };
-    let hooked = os::install(&mut ctx, names.iter().map(|(a, n)| (n, a)), &mut settings);
+    // Settings come from `config` only: `names` holds them too, keyed by value.
+    let routines = names
+        .iter()
+        .filter(|(_, n)| !SETTINGS.contains(&n.as_str()))
+        .map(|(a, n)| (n, a));
+    let hooked = os::install(&mut ctx, routines.chain(&config), &mut settings);
     mods::route(&mut ctx);
     println!("replaced {} system routines", hooked.len());
-    *NAMES.lock().unwrap() = names;
+    settings.names = names;
     let (snap_rom, snap_entry) = (rom_bytes.clone(), game.entry);
     ctx.interpret = interpret;
     interp::install(
         &mut ctx,
+        &mut settings.interp,
         Box::new(move |ram, addr| written_code(ram, &snap_rom, snap_entry, addr)),
         local.join("images"),
     );
@@ -813,6 +846,9 @@ fn run_args(
     }));
     // The context lives in a box that is never freed: guest threads keep
     // using it until the process exits.
+    // shortcut: each run in one process leaks its RAM and cartridge copy
+    // (~76 MiB at most), free them in os::release once halted if game
+    // switching gets heavy.
     let ctx: &'static mut Ctx = Box::leak(Box::new(ctx));
     let script = match input.as_ref().map(|p| {
         std::fs::read_to_string(p)
@@ -820,10 +856,7 @@ fn run_args(
             .and_then(|t| n64rusty_host::script::parse(&t))
             .map_err(|e| format!("{}: {e}", p.display()))
     }) {
-        Some(Err(e)) => {
-            eprintln!("error: input script {e}");
-            return ExitCode::from(2);
-        }
+        Some(Err(e)) => return refuse(&format!("input script {e}")),
         Some(Ok(events)) => Some(events),
         None => None,
     };
@@ -831,21 +864,17 @@ fn run_args(
     // apart by the library's routine names in the local symbol map. A game
     // whose microcode extends it with stream commands says so in its own
     // config (`n_audio_streams = 0x1`).
-    let streams = by_name.contains_key(N_AUDIO_STREAMS);
+    let streams = config.contains_key(N_AUDIO_STREAMS);
     let n_audio = streams || N_AUDIO.iter().any(|n| by_name.contains_key(*n));
     let media = media::Media::new(capture, every, wav, n_audio, script)
         .with_audio_streams(streams)
-        .with_readback_frames(by_name.get(READBACK_FRAMES).copied())
+        .with_readback_frames(config.get(READBACK_FRAMES).copied())
         .with_game_ram(game_ram)
         .with_scale(scale)
         .with_widescreen(wide)
         .with_between(between)
         .with_hud(run_config.window.hud.clone(), run_config.window.hud_when);
     let entry = game.entry;
-    WINDOW.store(
-        window && !run_config.headless,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     if window {
         return live::play(&run_config, media, move |devices| {
             run_and_report(
@@ -857,6 +886,46 @@ fn run_args(
     ExitCode::from(run_and_report(
         ctx, entry, rom_bytes, frames, devices, save, settings, &local, ram_out,
     ))
+}
+
+/// Prints `why` as an error and gives the exit code for a refused run.
+fn refuse(why: &str) -> ExitCode {
+    eprintln!("error: {why}");
+    ExitCode::from(USAGE_ERROR)
+}
+
+/// Reads the ROM at `path` and checks it is the one `game` was generated
+/// from. Notes the path for mods that switch games (`ROM_PATH`).
+fn load_rom(path: &std::path::Path, game: &Game) -> Result<Rom, String> {
+    let rom = std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| Rom::from_bytes(b).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    *ROM_PATH.lock().unwrap() = Some(path.to_path_buf());
+    if rom.sha256 != game.sha256 {
+        return Err(format!(
+            "this build was generated from ROM {}, but {} is {}",
+            game.sha256,
+            path.display(),
+            rom.sha256
+        ));
+    }
+    Ok(rom)
+}
+
+/// Opens the save file at `path` (in memory without one) and fits the
+/// cartridge EEPROM of `eeprom` bytes the game's config names: `eeprom =
+/// 0x200` (4 Kbit) or `0x800` (16 Kbit).
+fn open_save(path: Option<PathBuf>, eeprom: Option<u32>) -> Result<save::Save, String> {
+    let mut save = match path {
+        Some(p) => save::Save::open(&p).map_err(|e| format!("save file {}: {e}", p.display()))?,
+        None => save::Save::in_memory(),
+    };
+    if let Some(size) = eeprom {
+        save.set_eeprom(size as usize)
+            .map_err(|e| format!("config: {e}"))?;
+    }
+    Ok(save)
 }
 
 /// Runs the game to its end and prints the report; returns the exit code.
@@ -950,6 +1019,28 @@ fn run_and_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_report_shows_only_its_own_runs_names_and_positions() {
+        fn routine(_: &mut Ctx) {}
+        let mut c = Ctx::new(Memory::new(0x10000));
+        c.register(0x8000_1000, routine);
+        c.call(0x8000_1000);
+        c.tlb_refill = 0x8000_0080;
+        let names = BTreeMap::from([(0x8000_1000, "first_routine".to_string())]);
+        let report = crash_report(&c, &names, (0x8000_1234, 0x8000_5678));
+        for part in [
+            "0x80001000 first_routine",
+            "outside plain RAM at 0x80001234",
+            "interpreter then at 0x80005678",
+        ] {
+            assert!(report.contains(part), "{part} missing from:\n{report}");
+        }
+        let next = crash_report(&c, &BTreeMap::new(), (0, 0));
+        assert!(!next.contains("first_routine"), "{next}");
+        assert!(!next.contains("outside plain RAM"), "{next}");
+        assert!(next.contains("interpreter then at 0x00000000"), "{next}");
+    }
 
     #[test]
     fn routine_list_keeps_replaced_and_audio_routines() {
@@ -1327,6 +1418,58 @@ mod tests {
     }
 
     #[test]
+    fn record_run_leaves_a_log_it_cannot_read_alone() {
+        const NOT_UTF8: [u8; 2] = [0xFF, 0xFE];
+        let dir = run_folder("unreadable-log");
+        std::fs::write(dir.join("dma.txt"), NOT_UTF8).unwrap();
+        let ram = vec![0; 0x1000];
+        let result = record_run(
+            &dir,
+            &[(0x1000, 0x8000_0400, 0x10)],
+            &os::Outcome::Returned,
+            &ram,
+            &[],
+            TEST_ENTRY,
+            &interp::Seen::new(),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(dir.join("dma.txt")).unwrap(), NOT_UTF8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_that_share_a_value_are_all_read() {
+        let path = std::env::temp_dir().join(format!("settings-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "readback_frames = 0x1\nn_audio_streams = 0x1\nosCreateThread = 0x1\n",
+        )
+        .unwrap();
+        let settings = read_settings(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(settings[READBACK_FRAMES], 1);
+        assert_eq!(settings[N_AUDIO_STREAMS], 1);
+        assert_eq!(settings.len(), 2, "routines are not settings");
+        std::fs::write(&path, "rumble = 1\neeprom = 512\n").unwrap();
+        let e = read_settings(std::slice::from_ref(&path)).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            e.ends_with(":1: rumble = 1: not a hex value like 0x200"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_dma_source_that_wraps_does_not_panic() {
+        // A KSEG1 address and a large ROM offset overflow plain u32 adds.
+        let dir = run_folder("wrapping-dma");
+        let ram = vec![0; 0x1000];
+        let dma = [(0xFFFF_0000, 0xA000_0100, 0x100)];
+        let found = missing_source(&dir, &dma, &ram, &[], TEST_ENTRY, 0xA000_0140).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_ne!(found, dma[0], "not still there: the ROM is empty");
+    }
+
+    #[test]
     fn record_run_saves_code_written_over_a_copy_as_an_image() {
         const RAM_AT: usize = 0x10_0000;
         const LEN: usize = 0x100;
@@ -1442,9 +1585,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The exit code `main_args` gives for a command line it refuses.
-    const USAGE_ERROR: u8 = 2;
-
     fn run_with(args: &[&str]) -> ExitCode {
         main_args(
             TEST_GAME,
@@ -1505,6 +1645,36 @@ mod tests {
         ] {
             assert_refused_at(&["game.z64", "--interpret", range], case);
         }
+    }
+
+    #[test]
+    fn main_args_refuses_a_second_rom() {
+        assert_refused_at(&["game.z64", "other.z64"], "second-rom");
+    }
+
+    #[test]
+    fn poke_scripts_add_up() {
+        let dir = std::env::temp_dir();
+        let script = |name: &str, text: &str| {
+            let path = dir.join(format!("{name}-{}.txt", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (first, second) = (
+            script("pokes-a", "1 80001000 1\n"),
+            script("pokes-b", "2 80001004 2\n"),
+        );
+        let args: Vec<String> = ["--poke", &first, "--poke", &second]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let parsed = parse_args(&args);
+        for p in [&first, &second] {
+            std::fs::remove_file(p).unwrap();
+        }
+        let pokes = parsed.ok().unwrap().pokes;
+        assert_eq!(pokes.len(), 2);
+        assert_eq!((pokes[0].from, pokes[1].from), (1, 2));
     }
 
     #[test]

@@ -97,6 +97,8 @@ pub fn load() -> Vec<(String, libloading::Library)> {
 /// On Android the copy also has to be in the app's own folder: code cannot
 /// run from the shared folder the mods are put in.
 fn runnable(path: &std::path::Path) -> std::path::PathBuf {
+    // Kept for the whole program on purpose: each game it plays needs copies
+    // under new names, and only its first load clears earlier processes' copies.
     static LOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     #[cfg(target_os = "android")]
     let dir = n64rusty_host::android::private_dir().map(|d| d.join("mods"));
@@ -168,7 +170,7 @@ extern "C" fn switch_game(
     // The documented limit holds for a mod that calls the raw field too,
     // not only through `Api::switch_game`.
     if data_len > HANDOFF_MAX {
-        println!("mod switch: {data_len} bytes of handoff data, more than {HANDOFF_MAX}");
+        eprintln!("warning: mod switch: {data_len} bytes of handoff data, more than {HANDOFF_MAX}");
         return false;
     }
     // SAFETY: the mod passes a string and bytes it owns.
@@ -178,16 +180,17 @@ extern "C" fn switch_game(
             std::slice::from_raw_parts(data, data_len),
         )
     };
-    let Some(sha) = std::str::from_utf8(sha).ok() else {
+    let Ok(sha) = std::str::from_utf8(sha) else {
+        eprintln!("warning: mod switch: the SHA-256 given is not UTF-8 text");
         return false;
     };
     let Some((path, _)) = crate::find_rom_path(sha) else {
-        println!("mod switch: no ROM with SHA-256 {sha}");
+        eprintln!("warning: mod switch: no ROM with SHA-256 {sha}");
         return false;
     };
     println!("switch to {}", path.display());
     *NEXT_HANDOFF.lock().unwrap() = Some(data.to_vec());
-    if crate::WINDOW.load(std::sync::atomic::Ordering::Relaxed) {
+    if crate::os::plays_in_window() {
         // The window stops the game, as for a ROM picked in its menu.
         n64rusty_host::one_window::request(n64rusty_host::one_window::Next::Rom(path));
     } else {
@@ -442,6 +445,28 @@ mod tests {
         );
     }
 
+    /// Whether `b_again` has called the hooked address again yet.
+    static CALLED_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" fn b_again(c: *mut c_void) {
+        seen('B');
+        // Once, a guest call back into the hooked address from inside the hook.
+        if !CALLED_AGAIN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            ctx(c).call(CHAINED);
+        }
+        call_original(c, CHAINED);
+    }
+
+    #[test]
+    fn a_call_back_into_a_hooked_address_runs_its_own_whole_chain() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        CALLED_AGAIN.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            run_chain(&[ModHook::Plain(a), ModHook::Plain(b_again)]),
+            ['B', 'B', 'A', 'o', 'A', 'o'],
+            "the inner call, then the rest of the outer chain"
+        );
+    }
+
     #[test]
     fn a_hook_that_skips_the_original_ends_the_chain() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,10 +550,9 @@ mod tests {
         std::fs::write(&other, &cart).unwrap();
         let sha = n64rusty_rom::Rom::from_bytes(cart).unwrap().sha256;
         *crate::ROM_PATH.lock().unwrap() = Some(dir.join("played.z64"));
-        crate::WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
+        windowed_run();
         let data = b"DATA\x01";
         let ok = switch_game(sha.as_ptr(), sha.len(), data.as_ptr(), data.len());
-        crate::WINDOW.store(false, std::sync::atomic::Ordering::Relaxed);
         let asked = n64rusty_host::one_window::take_request();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(ok);
@@ -541,6 +565,17 @@ mod tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(p, len) }, data);
         install(Vec::new(), &mut c, &mut Vec::new(), "");
         assert!(handoff(&mut len).is_null());
+    }
+
+    /// Makes a run in a window, as the player's are, this test's run.
+    fn windowed_run() {
+        // The run keeps a pointer to its context: it must outlive the test.
+        let c = Box::leak(Box::new(Ctx::new(n64rusty_runtime::Memory::new(16))));
+        let settings = crate::os::Settings {
+            window: true,
+            ..crate::os::Settings::default()
+        };
+        crate::os::tests::enter_settings(settings, c);
     }
 
     /// A folder holding the smallest cartridge a ROM reads as, filled with
@@ -561,14 +596,13 @@ mod tests {
         let (dir, sha) = other_rom("switch-limit", 0);
         *crate::ROM_PATH.lock().unwrap() = Some(dir.join("played.z64"));
         *NEXT_HANDOFF.lock().unwrap() = None;
-        crate::WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
+        windowed_run();
         let over = vec![7u8; HANDOFF_MAX + 1];
         let refused = !switch_game(sha.as_ptr(), sha.len(), over.as_ptr(), over.len());
         let asked_over = n64rusty_host::one_window::take_request();
         let handed_over = NEXT_HANDOFF.lock().unwrap().take();
         let full = vec![7u8; HANDOFF_MAX];
         let taken = switch_game(sha.as_ptr(), sha.len(), full.as_ptr(), full.len());
-        crate::WINDOW.store(false, std::sync::atomic::Ordering::Relaxed);
         let asked_full = n64rusty_host::one_window::take_request();
         let handed_full = NEXT_HANDOFF.lock().unwrap().take();
         std::fs::remove_dir_all(&dir).unwrap();

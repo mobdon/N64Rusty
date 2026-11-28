@@ -60,7 +60,9 @@ list below picks the ones most likely to bite and says where they live.
   running the old translation.
 - Runner: code that runs on into a translated function without a jump stays
   in the interpreter; RSP tasks all take one fixed time; either interrupt
-  line lets every event through; the rumble motor is not passed to the host.
+  line lets every event through; the rumble motor is not passed to the host;
+  each run in one process leaks its RAM and cartridge copy (~76 MiB at most
+  per game switch).
 - Graphics: G_BRANCH_Z always takes the branch; only one blend formula is
   drawn blended; draws into other colour images are skipped; no LOD fraction
   (no mipmapping); raw TMEM bank tricks decode wrongly; big tiles lose the

@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use n64rusty_gfx::{Frame, Renderer, WindowTarget};
+use n64rusty_gfx::{Frame, RenderError, Renderer, WindowTarget};
 use n64rusty_host::{Guest, Pads, RunConfig};
 use n64rusty_runtime::Ctx;
 use winit::window::Window;
@@ -134,6 +134,9 @@ pub struct Screen {
     /// The last picture blended into the window; None when the window must
     /// be drawn again (new window, new picture settings).
     drawn: Option<Picture>,
+    /// `N64RUSTY_PROFILE=n`: a line on the window's drawing every n
+    /// pictures, read when the screen is made.
+    profile_every: Option<u32>,
 }
 
 /// One blended picture in the window: which game frame, how far it is
@@ -187,6 +190,7 @@ pub fn pair(mut media: Media) -> (Live, Screen) {
         cur: None,
         taken: 0,
         drawn: None,
+        profile_every: crate::media::profile_every(),
     };
     (live, screen)
 }
@@ -224,13 +228,13 @@ impl Guest for Screen {
             Some(prev) => renderer.present_between(prev, cur, picture.t, target, width, height),
             None => renderer.present(cur, target, width, height),
         };
+        profile_window(renderer, self.profile_every);
         match r {
             // shortcut: a picture the surface skipped (minimised, outdated)
             // counts as drawn; a new size or game frame draws again.
             Ok(()) => self.drawn = Some(picture),
-            Err(e) => eprintln!("warning: frame not shown: {e}"),
+            Err(e) => self.not_shown(e),
         }
-        profile_window(renderer);
     }
 
     fn view(&mut self, w: &n64rusty_host::config::WindowConfig, blend: Option<f64>) {
@@ -376,6 +380,27 @@ impl Screen {
             .is_some()
     }
 
+    /// After a picture could not be shown: a lost surface is replaced by a
+    /// new one on the same window, so the next picture draws again; any
+    /// other error is only reported.
+    fn not_shown(&mut self, e: RenderError) {
+        if !matches!(e, RenderError::SurfaceLost) {
+            eprintln!("warning: frame not shown: {e}");
+            return;
+        }
+        let Some((window, renderer, old)) = self.window.take() else {
+            return;
+        };
+        drop(old); // a window takes one surface at a time
+        match renderer.window_target(window.clone()) {
+            Ok(target) => self.window = Some((window, renderer, target)),
+            Err(e) => {
+                eprintln!("warning: the window's surface was lost and cannot be made again: {e}")
+            }
+        }
+        self.drawn = None;
+    }
+
     /// Draws the newest finished frame, if there is one, at the window's
     /// size, straight on the GPU.
     fn present(&mut self) {
@@ -386,18 +411,18 @@ impl Screen {
             return;
         };
         let size = window.inner_size();
-        if let Err(e) = renderer.present(&frame, target, size.width, size.height) {
-            eprintln!("warning: frame not shown: {e}");
+        let r = renderer.present(&frame, target, size.width, size.height);
+        profile_window(renderer, self.profile_every);
+        if let Err(e) = r {
+            self.not_shown(e);
         }
-        profile_window(renderer);
     }
 }
 
-/// With `N64RUSTY_PROFILE=n`, a line on the window's drawing every n
-/// pictures.
-fn profile_window(renderer: &mut n64rusty_gfx::Renderer) {
-    static EVERY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let Some(every) = *EVERY.get_or_init(crate::media::profile_every::<u32>) else {
+/// With `every` (see `Screen::profile_every`), a line on the window's
+/// drawing every that many pictures.
+fn profile_window(renderer: &mut n64rusty_gfx::Renderer, every: Option<u32>) {
+    let Some(every) = every else {
         return;
     };
     if renderer.stats().frames >= every {
@@ -648,6 +673,12 @@ mod tests {
         let (_, mut screen) = pair(Media::new(None, 60, None, false, None));
         screen.blend = Some(period);
         screen
+    }
+
+    #[test]
+    fn each_screen_reads_the_profile_setting_when_made() {
+        let (_, screen) = pair(Media::new(None, 60, None, false, None));
+        assert_eq!(screen.profile_every, crate::media::profile_every::<u32>());
     }
 
     #[test]

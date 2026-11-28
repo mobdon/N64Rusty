@@ -4,6 +4,11 @@ use n64rusty_runtime::Ctx;
 
 use super::arg;
 
+/// The widest field and the longest precision a format may ask for: longer
+/// than any debug line a game prints, and a guest's `%99999999999d` would
+/// otherwise run the player out of memory.
+const MAX_FIELD: usize = 1024;
+
 /// The NUL-terminated string at `at` (at most 1 KiB).
 fn guest_str(c: &Ctx, at: u32) -> String {
     (0..1024)
@@ -40,12 +45,14 @@ pub(super) fn format_guest(c: &Ctx, fmt: u32, first: usize) -> String {
             .split('.')
             .next()
             .and_then(|w| w.trim_end_matches(['l', 'h']).parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(0usize)
+            .min(MAX_FIELD);
         let zero = spec.starts_with('0');
         let left = spec.starts_with('-');
         let prec: Option<usize> = spec
             .split_once('.')
-            .and_then(|(_, p)| p.trim_end_matches(['l', 'h']).parse().ok());
+            .and_then(|(_, p)| p.trim_end_matches(['l', 'h']).parse().ok())
+            .map(|p: usize| p.min(MAX_FIELD));
         let mut next = || {
             k += 1;
             arg(c, k - 1)

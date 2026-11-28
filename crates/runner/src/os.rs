@@ -76,6 +76,70 @@ mod thread {
     pub const ID: u32 = 0x14;
 }
 
+/// Field offsets of an `OSTimer` in guest memory.
+mod timer {
+    /// The next timer in the library's list (`next`).
+    pub const NEXT: u32 = 0;
+    /// The previous timer in the library's list (`prev`).
+    pub const PREV: u32 = 4;
+    /// Ticks between repeats, 64-bit (`interval`).
+    pub const INTERVAL: u32 = 8;
+    /// Ticks to the first message, 64-bit (`value`).
+    pub const VALUE: u32 = 0x10;
+    /// The queue it posts to (`mq`).
+    pub const MQ: u32 = 0x18;
+    /// The message it posts (`msg`).
+    pub const MSG: u32 = 0x1C;
+}
+
+/// Field offsets of an `OSIoMesg` (a PI transfer request) in guest memory.
+mod io_mesg {
+    /// The message type, 16-bit (`hdr.type`).
+    pub const TYPE: u32 = 0;
+    /// The priority, 8-bit (`hdr.pri`).
+    pub const PRI: u32 = 2;
+    /// The queue told when the transfer is done (`hdr.retQueue`).
+    pub const RET_QUEUE: u32 = 4;
+    /// RAM address (`dramAddr`).
+    pub const DRAM_ADDR: u32 = 8;
+    /// Device address (`devAddr`).
+    pub const DEV_ADDR: u32 = 0x0C;
+    /// Bytes to move (`size`).
+    pub const SIZE: u32 = 0x10;
+    /// The handle of the device (`piHandle`).
+    pub const PI_HANDLE: u32 = 0x14;
+}
+
+/// Field offsets of an `OSPiHandle` in guest memory.
+mod pi_handle {
+    /// Bus latency, 8-bit (`latency`).
+    pub const LATENCY: u32 = 5;
+    /// Bus page size, 8-bit (`pageSize`).
+    pub const PAGE_SIZE: u32 = 6;
+    /// Bus release duration, 8-bit (`relDuration`).
+    pub const RELEASE: u32 = 7;
+    /// Bus pulse width, 8-bit (`pulse`).
+    pub const PULSE: u32 = 8;
+    /// The device's base address (`baseAddress`).
+    pub const BASE: u32 = 0x0C;
+    /// Bytes in the whole structure.
+    pub const SIZE: u32 = 0x74;
+}
+
+/// Keys of the timers the host sets for its own events (see
+/// `post_event_at`): small numbers below any guest timer, whose keys are
+/// the timers' addresses.
+mod event_timer {
+    /// A graphics task's RSP end.
+    pub const GFX_SP: u32 = 1;
+    /// A graphics task's RDP end.
+    pub const GFX_DP: u32 = 2;
+    /// Any other task's RSP end.
+    pub const TASK_SP: u32 = 3;
+    /// The next audio buffer starting.
+    pub const AI: u32 = 4;
+}
+
 /// Audio interface registers games may read straight.
 mod ai_reg {
     /// `AI_LEN_REG`: bytes left of the playing buffer.
@@ -182,7 +246,7 @@ impl Regs {
             f: c.f,
             fcr31: c.fcr31,
             fr: c.fr,
-            status: c.cop0[12],
+            status: c.cop0[COP0_STATUS],
         })
     }
 
@@ -193,7 +257,7 @@ impl Regs {
         c.f = self.f;
         c.fcr31 = self.fcr31;
         c.fr = self.fr;
-        c.cop0[12] = self.status;
+        c.cop0[COP0_STATUS] = self.status;
     }
 }
 
@@ -282,6 +346,9 @@ pub struct State {
     /// Message queues already warned about as unusable, so a thread
     /// blocked on one does not warn again at every reschedule.
     bad_queues: HashSet<u32>,
+    /// A DMA running past the end of RAM was warned about, so a game that
+    /// repeats it does not warn at every transfer.
+    warned_dma_past_ram: bool,
 }
 
 /// One cartridge DMA request: (ROM offset, RAM address, length).
@@ -291,6 +358,45 @@ pub type Dma = (u32, u32, u32);
 const RCP_MASK_ALL: u32 = 0x3F;
 
 impl State {
+    /// A state with nothing running and no retrace due, for a run of
+    /// `rom` set up with `settings` that ends at `frame_limit` retraces.
+    fn new(
+        rom: Arc<[u8]>,
+        devices: Box<dyn Devices>,
+        save: Save,
+        settings: Settings,
+        frame_limit: u64,
+    ) -> Self {
+        State {
+            threads: BTreeMap::new(),
+            current: None,
+            seq: 0,
+            events: HashMap::new(),
+            vi: None,
+            timers: BTreeMap::new(),
+            next_vi: u64::MAX,
+            time_offset: 0,
+            frames: 0,
+            frame_limit,
+            done: None,
+            rom,
+            framebuffer: 0,
+            devices,
+            save,
+            dma_log: HashMap::new(),
+            dma_count: 0,
+            settings,
+            rcp_mask: RCP_MASK_ALL,
+            pif: [0; 64],
+            report: String::new(),
+            flash_page: [0xFF; 128],
+            ai: Ai::default(),
+            halted: false,
+            bad_queues: HashSet::new(),
+            warned_dma_past_ram: false,
+        }
+    }
+
     /// Notes a cartridge DMA request.
     fn log_dma(&mut self, dma: Dma) {
         self.dma_count += 1;
@@ -376,6 +482,8 @@ struct Os {
     /// [`Settings::int_mask`], fixed for the run: read without the lock by
     /// `interrupt`, which runs at every deadline.
     int_mask: bool,
+    /// Where the interpreter was last, noted without the lock.
+    positions: crate::interp::Positions,
 }
 
 thread_local! {
@@ -441,9 +549,9 @@ pub struct Poke {
     pub bytes: u8,
 }
 
-/// What one run is set up with: debugging flags and per-game config
-/// values. [`run`] keeps them in that run's own state, so nothing carries
-/// over to the next game a player plays.
+/// What one run is set up with: debugging flags, per-game config values and
+/// the interpreter's state. [`run`] keeps them in that run's own state, so
+/// nothing carries over to the next game a player plays.
 #[derive(Debug, Default)]
 pub struct Settings {
     /// Memory writes made at retraces (`--poke`).
@@ -461,6 +569,36 @@ pub struct Settings {
     /// Whether each controller reports a Rumble Pak (a game asks with
     /// `rumble` in its config; others see no pak).
     pub rumble: bool,
+    /// Whether this run plays in a window, which ends the game when a mod
+    /// asks for another one; a headless run stops itself.
+    pub window: bool,
+    /// The game's routine names by address, for the crash report.
+    pub names: BTreeMap<u32, String>,
+    /// What the interpreter keeps for this run (see [`with_interp`]).
+    pub(crate) interp: crate::interp::Interp,
+}
+
+/// Where the interpreter of this thread's run was last (see
+/// [`crate::interp::Positions`]).
+pub(crate) fn positions() -> &'static crate::interp::Positions {
+    &os().positions
+}
+
+/// Runs `f` on the interpreter state of this thread's run, holding the
+/// run's lock: never call it with that lock held, and keep `f` short (no
+/// disk work). Guest code, which the interpreter runs, never runs with the
+/// state locked.
+pub(crate) fn with_interp<R>(f: impl FnOnce(&mut crate::interp::Interp) -> R) -> R {
+    f(&mut lock().settings.interp)
+}
+
+/// Whether the run of this thread, or else the newest run, plays in a
+/// window (see [`Settings::window`]).
+pub(crate) fn plays_in_window() -> bool {
+    MINE.get().or_else(last).is_some_and(|os| {
+        let st = os.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.settings.window
+    })
 }
 
 /// A fast hash of RAM, 8 bytes at a time.
@@ -505,6 +643,12 @@ pub fn parse_pokes(text: &str) -> Result<Vec<Poke>, String> {
         let (from, to) = frames.split_once('-').unwrap_or((frames, frames));
         let bytes = f.get(3).map_or(Some(4), |b| b.parse().ok());
         match (from.parse(), to.parse(), hex(addr), hex(value), bytes) {
+            (Ok(from), Ok(to), _, _, _) if from > to => {
+                return Err(format!(
+                    "line {}: last frame {to} is before first frame {from}",
+                    n + 1
+                ))
+            }
             (Ok(from), Ok(to), Some(addr), Some(value), Some(bytes @ (1 | 2 | 4))) => {
                 out.push(Poke {
                     from,
@@ -800,6 +944,11 @@ fn deliver_due(c: &mut Ctx, st: &mut State) {
     }
 }
 
+/// Index of the Status register among the COP0 registers.
+const COP0_STATUS: usize = 12;
+/// `OS_IM_ALL`: every CPU and RCP interrupt line enabled, as
+/// `osSetIntMask` reports it.
+const OS_IM_ALL: u32 = 0x003F_FF01;
 /// COP0 Status for the boot code: CU1, CU0, FR, all interrupt lines, IE.
 const STATUS_BOOT: u32 = 0x3400_FF01;
 /// Status.FR: 64-bit floating-point registers.
@@ -822,11 +971,11 @@ fn interrupt(c: &mut Ctx) {
     // timer's, IP7: osSetIntMask): try again on a later call.
     // shortcut: either line lets every event through; tell retraces from
     // timers if a game masks only one of them.
-    if c.cop0[12] & 1 == 0 {
+    if c.cop0[COP0_STATUS] & 1 == 0 {
         c.deadline = c.clock;
         return;
     }
-    if os().int_mask && c.cop0[12] & 0x8400 == 0 {
+    if os().int_mask && c.cop0[COP0_STATUS] & 0x8400 == 0 {
         c.deadline = c.clock;
         return;
     }
@@ -930,11 +1079,15 @@ fn wait_turn(st: MutexGuard<'static, State>, id: u32) -> MutexGuard<'static, Sta
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Host stack of each guest thread: guest calls, recursion included, run
+/// as host calls on it, so it must hold the deepest call chain a game makes.
+const GUEST_STACK_BYTES: usize = 256 << 20;
+
 fn spawn_thread(id: u32, generation: u64) {
     let run = os();
     std::thread::Builder::new()
         .name(format!("guest-{id:08x}"))
-        .stack_size(256 << 20)
+        .stack_size(GUEST_STACK_BYTES)
         .spawn(move || {
             MINE.set(Some(run));
             GENERATION.with(|g| g.set(generation));
@@ -963,13 +1116,13 @@ fn spawn_thread(id: u32, generation: u64) {
                 s => s,
             };
             c.fr = id == 0 || status & STATUS_FR != 0;
-            c.cop0[12] = if id == 0 { STATUS_BOOT } else { status };
+            c.cop0[COP0_STATUS] = if id == 0 { STATUS_BOOT } else { status };
             drop(st);
             let r = panic::catch_unwind(AssertUnwindSafe(|| c.call(entry)));
             let mut st = lock();
             match r {
                 Err(_) => {
-                    st.report = crate::crash_report(c);
+                    st.report = crate::crash_report(c, &st.settings.names, os().positions.get());
                     let m = PANIC_MESSAGE.lock().unwrap().clone();
                     st.finish(Outcome::Panic(m));
                 }
@@ -1000,41 +1153,20 @@ pub fn run(
     settings: Settings,
 ) -> (Outcome, String, u64) {
     ctx.on_deadline = Some(interrupt);
-    ctx.cop0[12] = STATUS_BOOT;
+    ctx.cop0[COP0_STATUS] = STATUS_BOOT;
     ctx.deadline = TICKS_PER_FRAME;
     // Never freed: a stopped run's parked threads keep waiting on its lock.
     let int_mask = settings.int_mask;
     let this: &'static Os = Box::leak(Box::new(Os {
         state: Mutex::new(State {
-            threads: BTreeMap::new(),
             current: Some(0),
-            seq: 0,
-            events: HashMap::new(),
-            vi: None,
-            timers: BTreeMap::new(),
             next_vi: TICKS_PER_FRAME,
-            time_offset: 0,
-            frames: 0,
-            frame_limit,
-            done: None,
-            rom,
-            framebuffer: 0,
-            devices,
-            save,
-            dma_log: HashMap::new(),
-            dma_count: 0,
-            settings,
-            rcp_mask: RCP_MASK_ALL,
-            pif: [0; 64],
-            report: String::new(),
-            flash_page: [0xFF; 128],
-            ai: Ai::default(),
-            halted: false,
-            bad_queues: HashSet::new(),
+            ..State::new(rom, devices, save, settings, frame_limit)
         }),
         cv: Condvar::new(),
         ctx: AtomicPtr::new(ctx as *mut Ctx),
         int_mask,
+        positions: Default::default(),
     }));
     MINE.set(Some(this));
     LAST.store(this as *const Os as *mut Os, Ordering::Release);
@@ -1080,7 +1212,7 @@ pub fn run(
                 "{}\nthe running thread is {:?}\n{}",
                 st.describe_threads(),
                 st.current,
-                crate::crash_report(c)
+                crate::crash_report(c, &st.settings.names, os().positions.get())
             );
             st.done = Some(Outcome::Hang(d));
             break;
@@ -1378,12 +1510,12 @@ fn os_set_timer(c: &mut Ctx) {
     let first = if countdown > 0 { countdown } else { interval };
     // The OSTimer as the system library fills it (no list links: the host
     // keeps the timers).
-    c.mem.write_u32(t, 0);
-    c.mem.write_u32(t + 4, 0);
-    c.mem.write_u64(t + 8, interval);
-    c.mem.write_u64(t + 0x10, first);
-    c.mem.write_u32(t + 0x18, mq);
-    c.mem.write_u32(t + 0x1C, msg);
+    c.mem.write_u32(t + timer::NEXT, 0);
+    c.mem.write_u32(t + timer::PREV, 0);
+    c.mem.write_u64(t + timer::INTERVAL, interval);
+    c.mem.write_u64(t + timer::VALUE, first);
+    c.mem.write_u32(t + timer::MQ, mq);
+    c.mem.write_u32(t + timer::MSG, msg);
     let at = due_at(c.clock, first);
     lock().timers.insert(
         t,
@@ -1414,11 +1546,8 @@ fn pi_dma(c: &mut Ctx, st: &mut State, dir: u32, dev: u32, ram: u32, len: u32) {
         return;
     };
     flash_ops(c, st);
-    let at = (ram & PHYS_MASK) as usize;
-    let n = len as usize;
-    if at + n > c.mem.bytes().len() {
-        panic!("save memory DMA at {ram:#010x}+{len:#x} runs past RAM");
-    }
+    let range = dma_range(c, st, ram, len);
+    let (at, n) = (range.start, range.len());
     let flash = c
         .mem
         .io_mut()
@@ -1458,20 +1587,35 @@ fn flash_ops(c: &mut Ctx, st: &mut State) {
     }
 }
 
+/// The part of the RAM range `ram`, `len` bytes, that lies in RAM. A guest
+/// DMA that runs past the end moves only what fits (warned about once).
+fn dma_range(c: &Ctx, st: &mut State, ram: u32, len: u32) -> std::ops::Range<usize> {
+    let size = c.mem.bytes().len();
+    let at = ((ram & PHYS_MASK) as usize).min(size);
+    let n = (len as usize).min(size - at);
+    if n < len as usize && !st.warned_dma_past_ram {
+        st.warned_dma_past_ram = true;
+        eprintln!(
+            "warning: DMA to {ram:#010x}+{len:#x} runs past RAM: moving {n:#x} bytes, called from {:#010x}",
+            c.r[31] as u32
+        );
+    }
+    at..at + n
+}
+
 /// Copies `len` bytes of cartridge space at PI address `dev` into RAM.
 fn cart_copy(c: &mut Ctx, st: &mut State, dev: u32, ram: u32, len: u32) {
     let off = (dev & 0x0FFF_FFFF) as usize;
-    let at = (ram & PHYS_MASK) as usize;
-    let n = len as usize;
-    let bytes = c.mem.bytes_mut();
-    if at + n > bytes.len() {
-        panic!("cartridge DMA to {ram:#010x}+{len:#x} runs past RAM");
-    }
-    for k in 0..n {
-        bytes[at + k] = st.rom.get(off + k).copied().unwrap_or(0);
-    }
+    let range = dma_range(c, st, ram, len);
+    let n = range.len();
+    let bytes = &mut c.mem.bytes_mut()[range];
+    // Past the end of the ROM reads as zeros.
+    let rom = st.rom.get(off..).unwrap_or_default();
+    let have = rom.len().min(n);
+    bytes[..have].copy_from_slice(&rom[..have]);
+    bytes[have..].fill(0);
     st.log_dma((off as u32, ram, len));
-    c.overlay_loaded(off as u32, ram, len);
+    c.overlay_loaded(off as u32, ram, n as u32);
 }
 
 fn os_pi_start_dma(c: &mut Ctx) {
@@ -1487,13 +1631,15 @@ fn os_pi_start_dma(c: &mut Ctx) {
     // it on (type, priority, return queue, RAM and cartridge address,
     // size): games match the message they get back by these fields.
     const OS_MESG_TYPE_DMAREAD: u16 = 11;
-    c.mem
-        .write_u16(mb, OS_MESG_TYPE_DMAREAD + u16::from(dir != 0));
-    c.mem.write_u8(mb + 2, arg(c, 1) as u8);
-    c.mem.write_u32(mb + 4, mq);
-    c.mem.write_u32(mb + 8, ram);
-    c.mem.write_u32(mb + 0x0C, dev);
-    c.mem.write_u32(mb + 0x10, len);
+    c.mem.write_u16(
+        mb + io_mesg::TYPE,
+        OS_MESG_TYPE_DMAREAD + u16::from(dir != 0),
+    );
+    c.mem.write_u8(mb + io_mesg::PRI, arg(c, 1) as u8);
+    c.mem.write_u32(mb + io_mesg::RET_QUEUE, mq);
+    c.mem.write_u32(mb + io_mesg::DRAM_ADDR, ram);
+    c.mem.write_u32(mb + io_mesg::DEV_ADDR, dev);
+    c.mem.write_u32(mb + io_mesg::SIZE, len);
     let mut st = lock();
     pi_dma(c, &mut st, dir, dev, ram, len);
     if mq != 0 {
@@ -1505,16 +1651,18 @@ fn os_pi_start_dma(c: &mut Ctx) {
 
 fn os_epi_start_dma(c: &mut Ctx) {
     let (handle, mb, dir) = (arg(c, 0), arg(c, 1), arg(c, 2));
-    let base = c.mem.read_u32(handle + 0x0C);
-    let mq = c.mem.read_u32(mb + 4);
-    let ram = c.mem.read_u32(mb + 8);
-    let dev = c.mem.read_u32(mb + 0x0C);
-    let len = c.mem.read_u32(mb + 0x10);
+    let base = c.mem.read_u32(handle + pi_handle::BASE);
+    let mq = c.mem.read_u32(mb + io_mesg::RET_QUEUE);
+    let ram = c.mem.read_u32(mb + io_mesg::DRAM_ADDR);
+    let dev = c.mem.read_u32(mb + io_mesg::DEV_ADDR);
+    let len = c.mem.read_u32(mb + io_mesg::SIZE);
     // As the system library does: the message type, and the handle.
     const OS_MESG_TYPE_EDMAREAD: u16 = 15;
-    c.mem
-        .write_u16(mb, OS_MESG_TYPE_EDMAREAD + u16::from(dir != 0));
-    c.mem.write_u32(mb + 0x14, handle);
+    c.mem.write_u16(
+        mb + io_mesg::TYPE,
+        OS_MESG_TYPE_EDMAREAD + u16::from(dir != 0),
+    );
+    c.mem.write_u32(mb + io_mesg::PI_HANDLE, handle);
     let mut st = lock();
     // The system library ORs the handle base with the device address: a
     // handle may give the full address in either.
@@ -1543,7 +1691,7 @@ fn os_pi_raw_start_dma(c: &mut Ctx) {
 fn os_epi_raw_start_dma(c: &mut Ctx) {
     let (handle, dir, dev, ram) = (arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
     let len = arg(c, 4);
-    let base = c.mem.read_u32(handle + 0x0C);
+    let base = c.mem.read_u32(handle + pi_handle::BASE);
     let mut st = lock();
     pi_dma(c, &mut st, dir, base | dev, ram, len);
     post_event(c, &mut st, event::PI);
@@ -1568,18 +1716,19 @@ fn os_cart_rom_init(c: &mut Ctx) {
     // OSPiHandle: type 0 (cartridge), base address 0xB000_0000 (the DMA
     // routines keep only the low bits), and the bus timing the boot code
     // set from the ROM header (latency, page size, release, pulse).
-    for k in 0..0x74 / 4 {
+    for k in 0..pi_handle::SIZE / 4 {
         c.mem.write_u32(CART_HANDLE + 4 * k, 0);
     }
     let h = lock()
         .rom
         .get(..4)
         .map_or([0; 4], |b| b.try_into().unwrap());
-    c.mem.write_u8(CART_HANDLE + 5, h[3]);
-    c.mem.write_u8(CART_HANDLE + 6, h[1] & 0x0F);
-    c.mem.write_u8(CART_HANDLE + 7, h[1] >> 4);
-    c.mem.write_u8(CART_HANDLE + 8, h[2]);
-    c.mem.write_u32(CART_HANDLE + 0x0C, 0xB000_0000);
+    c.mem.write_u8(CART_HANDLE + pi_handle::LATENCY, h[3]);
+    c.mem
+        .write_u8(CART_HANDLE + pi_handle::PAGE_SIZE, h[1] & 0x0F);
+    c.mem.write_u8(CART_HANDLE + pi_handle::RELEASE, h[1] >> 4);
+    c.mem.write_u8(CART_HANDLE + pi_handle::PULSE, h[2]);
+    c.mem.write_u32(CART_HANDLE + pi_handle::BASE, 0xB000_0000);
     ret(c, CART_HANDLE);
 }
 
@@ -1688,55 +1837,12 @@ fn run_pif(pif: &mut [u8; 64], pads: &[Pad; 4], save: &mut Save, rumble: bool) {
                 if at + rx > 63 {
                     break;
                 }
-                let pad = pads.get(ch).filter(|p| p.connected);
-                let eeprom = save.eeprom().len();
-                let reply: Option<Vec<u8>> = if ch == 4 && eeprom > 0 {
-                    // Status (16 Kbit or 4 Kbit), read or write one 8-byte block.
-                    // The block number is only sent when there are two
-                    // bytes out; a shorter block reads or writes nothing.
-                    let block = (tx >= 2).then(|| usize::from(pif[cmd + 1]) * 8);
-                    match (pif[cmd], block) {
-                        (pif::STATUS | pif::RESET, _) => {
-                            Some(vec![0x00, if eeprom > 512 { 0xC0 } else { 0x80 }, 0x00])
-                        }
-                        (pif::EEPROM_READ, Some(block)) if block + 8 <= eeprom => {
-                            Some(save.eeprom()[block..block + 8].to_vec())
-                        }
-                        (pif::EEPROM_WRITE, Some(block)) if block + 8 <= eeprom && tx >= 10 => {
-                            let data = pif[cmd + 2..cmd + 10].to_vec();
-                            save.eeprom_write(block, &data);
-                            Some(vec![0x00])
-                        }
-                        _ => None,
-                    }
+                let command = &pif[cmd..cmd + tx];
+                let reply = if ch == 4 && !save.eeprom().is_empty() {
+                    eeprom_reply(save, command)
                 } else {
-                    pad.and_then(|p| match pif[cmd] {
-                        pif::STATUS | pif::RESET => Some(vec![0x05, 0x00, u8::from(rumble)]),
-                        pif::READ_BUTTONS => Some(vec![
-                            (p.buttons >> 8) as u8,
-                            p.buttons as u8,
-                            p.stick_x as u8,
-                            p.stick_y as u8,
-                        ]),
-                        // A Rumble Pak answers 0x80 from its ID area
-                        // (0x8000) and takes motor writes at 0xC000.
-                        // shortcut: the motor itself is not passed to the
-                        // host's controller.
-                        pif::PAK_READ if rumble && tx >= 3 => {
-                            let addr = (u16::from(pif[cmd + 1]) << 8) & 0xF000;
-                            let data = vec![if addr == 0x8000 { 0x80 } else { 0 }; 32];
-                            let crc = pak_crc(&data);
-                            Some([data, vec![crc]].concat())
-                        }
-                        pif::PAK_WRITE if rumble && tx >= 35 => {
-                            Some(vec![pak_crc(&pif[cmd + 3..cmd + 35])])
-                        }
-                        // No pak: the check byte is the complement of the
-                        // data's.
-                        pif::PAK_READ => Some([vec![0; 32], vec![0xFF]].concat()),
-                        pif::PAK_WRITE => Some(vec![0xFF]),
-                        _ => None,
-                    })
+                    let pad = pads.get(ch).filter(|p| p.connected);
+                    pad.and_then(|p| controller_reply(p, rumble, command))
                 };
                 match reply {
                     Some(r) => {
@@ -1751,6 +1857,56 @@ fn run_pif(pif: &mut [u8; 64], pads: &[Pad; 4], save: &mut Save, rumble: bool) {
         }
     }
     pif[63] = 0;
+}
+
+/// The cartridge EEPROM's reply to `command` (the bytes sent, command
+/// first): status (16 Kbit or 4 Kbit), or reading or writing one 8-byte
+/// block. The block number is only sent when there are two bytes out; a
+/// shorter command reads or writes nothing.
+fn eeprom_reply(save: &mut Save, command: &[u8]) -> Option<Vec<u8>> {
+    let eeprom = save.eeprom().len();
+    let block = command.get(1).map(|&b| usize::from(b) * 8);
+    match (command.first().copied()?, block) {
+        (pif::STATUS | pif::RESET, _) => {
+            Some(vec![0x00, if eeprom > 512 { 0xC0 } else { 0x80 }, 0x00])
+        }
+        (pif::EEPROM_READ, Some(block)) if block + 8 <= eeprom => {
+            Some(save.eeprom()[block..block + 8].to_vec())
+        }
+        (pif::EEPROM_WRITE, Some(block)) if block + 8 <= eeprom && command.len() >= 10 => {
+            save.eeprom_write(block, &command[2..10]);
+            Some(vec![0x00])
+        }
+        _ => None,
+    }
+}
+
+/// The reply of the connected controller `pad` to `command` (the bytes
+/// sent, command first), with a Rumble Pak plugged in when `rumble`.
+fn controller_reply(pad: &Pad, rumble: bool, command: &[u8]) -> Option<Vec<u8>> {
+    match command.first().copied()? {
+        pif::STATUS | pif::RESET => Some(vec![0x05, 0x00, u8::from(rumble)]),
+        pif::READ_BUTTONS => Some(vec![
+            (pad.buttons >> 8) as u8,
+            pad.buttons as u8,
+            pad.stick_x as u8,
+            pad.stick_y as u8,
+        ]),
+        // A Rumble Pak answers 0x80 from its ID area (0x8000) and takes
+        // motor writes at 0xC000.
+        // shortcut: the motor itself is not passed to the host's controller.
+        pif::PAK_READ if rumble && command.len() >= 3 => {
+            let addr = (u16::from(command[1]) << 8) & 0xF000;
+            let data = vec![if addr == 0x8000 { 0x80 } else { 0 }; 32];
+            let crc = pak_crc(&data);
+            Some([data, vec![crc]].concat())
+        }
+        pif::PAK_WRITE if rumble && command.len() >= 35 => Some(vec![pak_crc(&command[3..35])]),
+        // No pak: the check byte is the complement of the data's.
+        pif::PAK_READ => Some([vec![0; 32], vec![0xFF]].concat()),
+        pif::PAK_WRITE => Some(vec![0xFF]),
+        _ => None,
+    }
 }
 
 /// The check byte a controller pak sends after 32 bytes of data (CRC-8,
@@ -1787,11 +1943,11 @@ fn os_sp_task_start_go(c: &mut Ctx) {
     // shortcut: one fixed time for every task, not its real length.
     let at = c.clock + TASK_TICKS;
     if kind == crate::media::TASK_GFX {
-        post_event_at(c, &mut st, event::SP, at, 1);
+        post_event_at(c, &mut st, event::SP, at, event_timer::GFX_SP);
         // Graphics tasks also finish on the RDP.
-        post_event_at(c, &mut st, event::DP, at + 1, 2);
+        post_event_at(c, &mut st, event::DP, at + 1, event_timer::GFX_DP);
     } else {
-        post_event_at(c, &mut st, event::SP, at, 3);
+        post_event_at(c, &mut st, event::SP, at, event_timer::TASK_SP);
     }
     let _st = reschedule(c, st);
 }
@@ -1800,7 +1956,7 @@ fn os_sp_task_start_go(c: &mut Ctx) {
 const TASK_TICKS: u64 = COUNT_HZ / 1000;
 
 /// Posts the message registered for event `e` at clock `at`, as a timer
-/// under `key`: a small number no guest timer has (theirs are addresses).
+/// under `key`, one of [`event_timer`].
 fn post_event_at(c: &mut Ctx, st: &mut State, e: u32, at: u64, key: u32) {
     if let Some(&(mq, msg)) = st.events.get(&e) {
         st.timers.insert(
@@ -1820,7 +1976,7 @@ fn os_ai_set_next_buffer(c: &mut Ctx) {
     let (addr, len) = (arg(c, 0), arg(c, 1));
     let mut st = lock();
     // Both slots taken: refused, as the system library does, so at most one
-    // buffer waits to start (and one AI event, key 4, is pending).
+    // buffer waits to start (and one AI event is pending).
     if st.ai.status(c.clock) >> 31 != 0 {
         drop(st);
         ret(c, u32::MAX);
@@ -1829,7 +1985,7 @@ fn os_ai_set_next_buffer(c: &mut Ctx) {
     // The AI interrupt comes as the buffer starts playing, which frees its
     // slot for the next one.
     match st.ai.push(c.clock, len) {
-        Some(at) if at > c.clock => post_event_at(c, &mut st, event::AI, at, 4),
+        Some(at) if at > c.clock => post_event_at(c, &mut st, event::AI, at, event_timer::AI),
         Some(_) => post_event(c, &mut st, event::AI),
         None => {}
     }
@@ -1891,16 +2047,16 @@ fn os_inval_icache(c: &mut Ctx) {
 /// the mask before.
 fn os_set_int_mask(c: &mut Ctx) {
     if !os().int_mask {
-        ret(c, 0x003F_FF01);
+        ret(c, OS_IM_ALL);
         return;
     }
     let mut st = lock();
     let new = arg(c, 0);
-    let status = c.cop0[12];
+    let status = c.cop0[COP0_STATUS];
     let old = 1 | (status & 0xFF00) | (st.rcp_mask << 16);
     st.rcp_mask = (new >> 16) & RCP_MASK_ALL;
     drop(st);
-    c.cop0[12] = (status & !0xFF00) | (new & 0xFF00);
+    c.cop0[COP0_STATUS] = (status & !0xFF00) | (new & 0xFF00);
     ret(c, old);
 }
 
@@ -2011,7 +2167,7 @@ pub fn install<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2040,26 +2196,26 @@ mod tests {
     fn the_interrupt_mask_goes_into_status_and_holds_back_interrupts() {
         let mut c = Ctx::new(n64rusty_runtime::Memory::new(0x1000));
         enter(idle_state(), &mut c);
-        c.cop0[12] = STATUS_THREAD;
+        c.cop0[COP0_STATUS] = STATUS_THREAD;
         // Without the config name nothing is masked.
         c.r[4] = 1;
         os_set_int_mask(&mut c);
-        assert_eq!(c.cop0[12], STATUS_THREAD);
+        assert_eq!(c.cop0[COP0_STATUS], STATUS_THREAD);
         let mut st = idle_state();
         st.settings.int_mask = true;
         enter(st, &mut c);
         c.r[4] = 1; // OS_IM_NONE
         os_set_int_mask(&mut c);
-        assert_eq!(c.r[2] as u32, 0x003F_FF01, "the mask before");
-        assert_eq!(c.cop0[12] & 0xFF00, 0);
+        assert_eq!(c.r[2] as u32, OS_IM_ALL, "the mask before");
+        assert_eq!(c.cop0[COP0_STATUS] & 0xFF00, 0);
         // Masked: an interrupt due now waits for a later call.
         c.clock = 100;
         interrupt(&mut c);
         assert_eq!(c.deadline, 100);
         // Restoring the old mask brings the lines back.
-        c.r[4] = 0x003F_FF01;
+        c.r[4] = u64::from(OS_IM_ALL);
         os_set_int_mask(&mut c);
-        assert_eq!(c.cop0[12], STATUS_THREAD);
+        assert_eq!(c.cop0[COP0_STATUS], STATUS_THREAD);
         assert_eq!(c.r[2] as u32, 1);
     }
 
@@ -2071,8 +2227,37 @@ mod tests {
             cv: Condvar::new(),
             ctx: AtomicPtr::new(c as *mut Ctx),
             int_mask,
+            positions: Default::default(),
         }));
         MINE.set(Some(run));
+    }
+
+    /// Makes a run set up with `settings`, with nothing running, the run of
+    /// this test's thread, with `c` its context.
+    pub(crate) fn enter_settings(settings: Settings, c: &mut Ctx) {
+        enter(
+            State {
+                settings,
+                ..idle_state()
+            },
+            c,
+        );
+    }
+
+    #[test]
+    fn each_run_keeps_its_own_window_and_names() {
+        let mut c = Ctx::new(n64rusty_runtime::Memory::new(0x1000));
+        let first = Settings {
+            window: true,
+            names: BTreeMap::from([(0x8000_1000, "first".to_string())]),
+            ..Settings::default()
+        };
+        enter_settings(first, &mut c);
+        assert!(plays_in_window());
+        assert_eq!(lock().settings.names[&0x8000_1000], "first");
+        enter_settings(Settings::default(), &mut c);
+        assert!(!plays_in_window());
+        assert!(lock().settings.names.is_empty());
     }
 
     #[test]
@@ -2104,7 +2289,7 @@ mod tests {
         let mut st = idle_state();
         st.settings.int_mask = true;
         enter(st, &mut c);
-        c.cop0[12] = STATUS_THREAD;
+        c.cop0[COP0_STATUS] = STATUS_THREAD;
         c.r[4] = RCP_NONE as u64;
         os_set_int_mask(&mut c);
         assert_eq!(lock().rcp_mask, 0, "this run masked every RCP line");
@@ -2245,6 +2430,8 @@ mod tests {
         );
         assert!(parse_pokes("100 8011AC80").is_err());
         assert!(parse_pokes("100 8011AC80 1 3").is_err());
+        let reversed = parse_pokes("200-100 8011AC80 1").unwrap_err();
+        assert!(reversed.contains("before first frame"), "{reversed}");
     }
 
     #[test]
@@ -2276,6 +2463,18 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_width_or_precision_is_cut_short() {
+        let mut c = Ctx::new(n64rusty_runtime::Memory::new(0x1000));
+        for (i, b) in "%9999999999d|%.9999999999f".bytes().chain([0]).enumerate() {
+            c.mem.write_u8(0x8000_0100 + i as u32, b);
+        }
+        c.r[29] = 0x8000_0800;
+        let text = format_guest(&c, 0x8000_0100, 1);
+        assert!(text.len() <= 3 * 1024, "{} bytes", text.len());
+        assert!(text.contains('|'), "both fields printed");
+    }
+
+    #[test]
     fn floats_print_as_c_does() {
         assert_eq!(c_float(1.5, 'e', 6), "1.500000e+00");
         assert_eq!(c_float(0.00012, 'E', 2), "1.20E-04");
@@ -2288,39 +2487,76 @@ mod tests {
 
     /// A state with nothing running and no retrace due.
     fn idle_state() -> State {
-        State {
-            threads: BTreeMap::new(),
-            current: None,
-            seq: 0,
-            events: HashMap::new(),
-            vi: None,
-            timers: BTreeMap::new(),
-            next_vi: u64::MAX,
-            time_offset: 0,
-            frames: 0,
-            frame_limit: u64::MAX,
-            done: None,
-            rom: Arc::from(Vec::new()),
-            framebuffer: 0,
-            devices: Box::new(crate::devices::Headless),
-            save: Save::in_memory(),
-            dma_log: HashMap::new(),
-            dma_count: 0,
-            settings: Settings::default(),
-            rcp_mask: RCP_MASK_ALL,
-            pif: [0; 64],
-            report: String::new(),
-            flash_page: [0xFF; 128],
-            ai: Ai::default(),
-            halted: false,
-            bad_queues: HashSet::new(),
-        }
+        State::new(
+            Arc::from(Vec::new()),
+            Box::new(crate::devices::Headless),
+            Save::in_memory(),
+            Settings::default(),
+            u64::MAX,
+        )
+    }
+
+    /// Adds a thread at priority `pri` in state `state` to `st`.
+    fn add_thread(st: &mut State, id: u32, pri: i32, state: TState) {
+        st.threads.insert(
+            id,
+            Thread {
+                id,
+                pri,
+                state,
+                entry: 0,
+                arg: 0,
+                sp: 0,
+                spawned: false,
+                regs: None,
+                seq: 0,
+                generation: id.into(),
+                cv: Arc::default(),
+            },
+        );
+    }
+
+    #[test]
+    fn equal_priorities_take_turns_in_the_order_they_became_ready() {
+        const FIRST: u32 = 0x8000_0100;
+        const SECOND: u32 = 0x8000_0200;
+        let mut st = idle_state();
+        add_thread(&mut st, FIRST, 10, TState::Stopped);
+        add_thread(&mut st, SECOND, 10, TState::Stopped);
+        // The higher address became ready first: map order does not decide.
+        st.make_ready(SECOND);
+        st.make_ready(FIRST);
+        assert_eq!(st.best_ready(), Some(SECOND));
+        // Ready again (a yield) puts it behind the other.
+        st.make_ready(SECOND);
+        assert_eq!(st.best_ready(), Some(FIRST));
+    }
+
+    #[test]
+    fn the_idle_thread_is_never_chosen() {
+        let mut st = idle_state();
+        add_thread(&mut st, 0x8000_0100, 0, TState::Ready);
+        assert_eq!(st.best_ready(), None);
+        add_thread(&mut st, 0x8000_0200, 1, TState::Waiting(Wait::Recv(0)));
+        assert_eq!(st.best_ready(), None, "a waiting thread is not ready");
+    }
+
+    #[test]
+    fn a_thread_made_again_in_the_same_memory_is_no_longer_mine() {
+        const ID: u32 = 0x8000_0100;
+        let mut st = idle_state();
+        add_thread(&mut st, ID, 10, TState::Ready);
+        GENERATION.with(|g| g.set(u64::from(ID)));
+        assert!(still_mine(&st, ID));
+        st.threads.get_mut(&ID).unwrap().generation += 1;
+        assert!(!still_mine(&st, ID), "a newer osCreateThread");
+        assert!(!still_mine(&st, 0x8000_0200), "no such thread");
     }
 
     /// Writes an OSMesgQueue's valid, first, count and buffer words.
     fn set_queue(c: &mut Ctx, mq: u32, valid: u32, first: u32, count: u32, buf: u32) {
         for (k, v) in [valid, first, count, buf].into_iter().enumerate() {
-            c.mem.write_u32(mq + 8 + 4 * k as u32, v);
+            c.mem.write_u32(mq + mq::VALID + 4 * k as u32, v);
         }
     }
 
@@ -2681,10 +2917,6 @@ mod tests {
     const PI_READ: u32 = 0;
     const PI_WRITE: u32 = 1;
     const DMA_RAM: u32 = 0x8000_0400;
-    /// Flash modes: the top byte of the mode command (libultra osFlash*).
-    const FLASH_READ: u8 = 0xF0;
-    const FLASH_ID: u8 = 0xE1;
-    const FLASH_PAGE_BUFFER: u8 = 0xB4;
     const FLASH_PAGE: usize = 128;
 
     /// A context whose save chip is flash, set to `mode`; `None` for SRAM.
@@ -2728,7 +2960,7 @@ mod tests {
     fn flash_read_mode_reads_the_array_at_twice_the_bus_offset() {
         // libultra osFlashReadArray halves the array offset for the bus.
         const BUS_OFFSET: u32 = 0x100;
-        let mut c = ctx_with_save_chip(Some(FLASH_READ));
+        let mut c = ctx_with_save_chip(Some(flash_mode::READ));
         let mut st = idle_state();
         st.save
             .write(2 * BUS_OFFSET as usize, &[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -2739,7 +2971,7 @@ mod tests {
     #[test]
     fn flash_id_mode_reads_the_chip_id() {
         // libultra osFlashReadId DMAs exactly 8 bytes of ID.
-        let mut c = ctx_with_save_chip(Some(FLASH_ID));
+        let mut c = ctx_with_save_chip(Some(flash_mode::ID));
         let mut st = idle_state();
         pi_dma(&mut c, &mut st, PI_READ, SAVE_BUS, DMA_RAM, 8);
         assert_eq!(ram_bytes(&c, DMA_RAM, 8), Flash::ID);
@@ -2750,7 +2982,7 @@ mod tests {
         // libultra osFlashWriteBuffer DMAs 128 bytes; osFlashWriteArray programs them.
         const PAGE_AT: usize = 3 * FLASH_PAGE;
         let page: Vec<u8> = (0..FLASH_PAGE as u8).map(|i| i | 0x80).collect();
-        let mut c = ctx_with_save_chip(Some(FLASH_PAGE_BUFFER));
+        let mut c = ctx_with_save_chip(Some(flash_mode::PAGE_BUFFER));
         let mut st = idle_state();
         put_ram(&mut c, DMA_RAM, &page);
         pi_dma(
@@ -2776,7 +3008,7 @@ mod tests {
     #[test]
     fn a_flash_erase_sets_its_bytes_to_ff_before_a_later_read() {
         const SECTOR: usize = 0x4000;
-        let mut c = ctx_with_save_chip(Some(FLASH_READ));
+        let mut c = ctx_with_save_chip(Some(flash_mode::READ));
         let mut st = idle_state();
         st.save.write(0, &[0x12; 16]);
         st.save.write(SECTOR, &[0x34; 16]);
@@ -2792,7 +3024,7 @@ mod tests {
 
     #[test]
     fn a_dma_write_to_flash_outside_page_buffer_mode_changes_nothing() {
-        let mut c = ctx_with_save_chip(Some(FLASH_READ));
+        let mut c = ctx_with_save_chip(Some(flash_mode::READ));
         let mut st = idle_state();
         put_ram(&mut c, DMA_RAM, &[0x55; 8]);
         pi_dma(&mut c, &mut st, PI_WRITE, SAVE_BUS, DMA_RAM, 8);
@@ -2829,6 +3061,26 @@ mod tests {
             [(FROM, DMA_RAM, 0x10)],
             "logged as a ROM offset"
         );
+    }
+
+    #[test]
+    fn a_dma_running_past_ram_moves_only_what_fits() {
+        const RAM: usize = 0x1000;
+        const FROM_END: u32 = 8;
+        let mut c = Ctx::new(n64rusty_runtime::Memory::new(RAM));
+        let mut st = idle_state();
+        st.rom = Arc::from(vec![0xAA; 0x100]);
+        let near_end = 0x8000_0000 + RAM as u32 - FROM_END;
+        pi_dma(&mut c, &mut st, PI_READ, CART_BUS, near_end, 0x100);
+        assert_eq!(ram_bytes(&c, near_end, 8), [0xAA; 8]);
+        assert!(st.warned_dma_past_ram);
+        // Starting past the end, or a huge length, moves nothing.
+        pi_dma(&mut c, &mut st, PI_READ, CART_BUS, 0x8000_2000, 0x10);
+        pi_dma(&mut c, &mut st, PI_READ, CART_BUS, near_end, u32::MAX);
+        // Save memory too.
+        let mut c = ctx_with_save_chip(None);
+        pi_dma(&mut c, &mut st, PI_WRITE, SAVE_BUS, near_end, 0x100);
+        pi_dma(&mut c, &mut st, PI_READ, SAVE_BUS, 0x8000_2000, 0x100);
     }
 
     #[test]

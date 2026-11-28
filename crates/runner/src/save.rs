@@ -60,17 +60,21 @@ impl Save {
 
     /// Fits an EEPROM of `size` bytes (512 or 2048), read from its file if
     /// there is one; bytes never written read as 0xFF. Fails on any other
-    /// size, since cartridges only carry those two.
+    /// size, since cartridges only carry those two, and when the file is
+    /// there but cannot be read: the game's next write would put a blank
+    /// image over the player's save.
     pub fn set_eeprom(&mut self, size: usize) -> Result<(), String> {
         if !EEPROM_SIZES.contains(&size) {
             return Err(format!(
                 "eeprom = {size:#x}: an EEPROM is 0x200 (4 Kbit) or 0x800 (16 Kbit) bytes"
             ));
         }
-        let mut data = self
-            .eep_file()
-            .and_then(|f| std::fs::read(f).ok())
-            .unwrap_or_default();
+        let mut data = match self.eep_file().map(|f| (std::fs::read(&f), f)) {
+            None => Vec::new(),
+            Some((Ok(b), _)) => b,
+            Some((Err(e), _)) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Some((Err(e), f)) => return Err(format!("{}: {e}", f.display())),
+        };
         data.resize(size, 0xFF);
         self.eeprom = data;
         Ok(())
@@ -164,6 +168,17 @@ mod tests {
         again.set_eeprom(0x200).unwrap();
         assert_eq!(again.eeprom()[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(!f.exists(), "SRAM untouched");
+    }
+
+    #[test]
+    fn an_eeprom_file_that_cannot_be_read_is_refused() {
+        let f = dir("eep-unreadable").join("save.sra");
+        // A folder where the file should be: reading it fails.
+        std::fs::create_dir(f.with_extension("eep")).unwrap();
+        let mut s = Save::open(&f).unwrap();
+        let e = s.set_eeprom(0x200).unwrap_err();
+        assert!(e.contains("save.eep"), "{e}");
+        assert!(s.eeprom().is_empty(), "no blank EEPROM fitted");
     }
 
     #[test]
