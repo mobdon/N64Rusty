@@ -83,6 +83,10 @@ const G_TEXTURE_GEN_LINEAR: u32 = 0x0008_0000;
 const G_TP_PERSP: u32 = 1 << 19;
 /// Other modes (high word): the texture filter field (0: point sampled).
 pub(crate) const G_MDSFT_TEXTFILT: u32 = 12;
+/// Other modes (high word): the palette type field (`G_TT_*`).
+const G_MDSFT_TEXTLUT: u32 = 14;
+/// Other modes (high word): the cycle type field (`G_CYC_*`).
+const G_MDSFT_CYCLETYPE: u32 = 20;
 
 // Cycle types (other modes, high word, bits 20-21).
 pub(crate) const G_CYC_2CYCLE: u32 = 1;
@@ -91,8 +95,21 @@ pub(crate) const G_CYC_FILL: u32 = 3;
 
 /// The cycle type in the high other-modes word `other_h`.
 pub(crate) fn cycle_type(other_h: u32) -> u32 {
-    (other_h >> 20) & 3
+    (other_h >> G_MDSFT_CYCLETYPE) & 3
 }
+
+// Texel and pixel size codes (`siz`).
+pub(crate) const G_IM_SIZ_4B: u32 = 0;
+pub(crate) const G_IM_SIZ_8B: u32 = 1;
+pub(crate) const G_IM_SIZ_16B: u32 = 2;
+pub(crate) const G_IM_SIZ_32B: u32 = 3;
+// Texture formats (`fmt`).
+pub(crate) const G_IM_FMT_RGBA: u32 = 0;
+pub(crate) const G_IM_FMT_CI: u32 = 2;
+pub(crate) const G_IM_FMT_IA: u32 = 3;
+// Palette types (other modes, high word, `G_MDSFT_TEXTLUT`).
+pub(crate) const G_TT_RGBA16: u32 = 2;
+pub(crate) const G_TT_IA16: u32 = 3;
 
 // Command numbers (the top byte of w0), F3DEX2.
 const G_SPNOOP: u32 = 0x00;
@@ -163,6 +180,15 @@ const G_MW_PERSPNORM: u32 = 0x0E;
 /// The light space of the variant that keeps normals apart.
 const G_MW_LIGHT_SPACE: u32 = 0x10;
 
+// Vertex fields `G_MODIFYVTX` overwrites.
+const G_MWO_POINT_RGBA: u32 = 0x10;
+const G_MWO_POINT_ST: u32 = 0x14;
+const G_MWO_POINT_XYSCREEN: u32 = 0x18;
+const G_MWO_POINT_ZSCREEN: u32 = 0x1C;
+
+/// Lights a game can switch on; the ambient light sits after them.
+const MAX_LIGHTS: usize = 7;
+
 // Move-memory indices (`G_MOVEMEM`).
 const G_MV_VIEWPORT: u32 = 8;
 const G_MV_LIGHT: u32 = 10;
@@ -203,7 +229,7 @@ pub struct Interpreter {
     viewport: Viewport,
     vtx: [Loaded; VTX_BUFFER],
     geometry: u32,
-    lights: [Light; 8],
+    lights: [Light; MAX_LIGHTS + 1],
     num_lights: usize,
     /// Look-at directions for texture generation (s, t).
     look_at: [[f32; 3]; 2],
@@ -392,7 +418,7 @@ impl Interpreter {
             },
             vtx: [Loaded::default(); VTX_BUFFER],
             geometry: 0,
-            lights: [Light::default(); 8],
+            lights: [Light::default(); MAX_LIGHTS + 1],
             num_lights: 0,
             look_at: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             tex_scale: [1.0; 2],
@@ -566,14 +592,7 @@ impl Interpreter {
                 // across both words. A triangle with one vertex three times
                 // fills an unused place.
                 G_TRI4_FIRST..=G_TRI4_LAST => {
-                    let f = |v: u32, s: u32| (v >> s) & 31;
-                    let tris = [
-                        [f(w0, 23), f(w0, 18), ((w0 >> 15) & 7) << 2 | w1 >> 30],
-                        [f(w0, 10), f(w0, 5), f(w0, 0)],
-                        [f(w1, 25), f(w1, 20), f(w1, 15)],
-                        [f(w1, 10), f(w1, 5), f(w1, 0)],
-                    ];
-                    for t in tris {
+                    for t in tri4_indices(w0, w1) {
                         if t[0] != t[1] || t[1] != t[2] {
                             self.tri(t.map(|i| i * 2), at);
                         }
@@ -796,7 +815,9 @@ impl Interpreter {
     fn moveword(&mut self, w0: u32, w1: u32, at: u32) {
         let (index, offset) = ((w0 >> 16) & 0xFF, w0 & 0xFFFF);
         match index {
-            G_MW_NUMLIGHT => self.num_lights = (w1 / self.light_size()).min(7) as usize,
+            G_MW_NUMLIGHT => {
+                self.num_lights = (w1 / self.light_size()).min(MAX_LIGHTS as u32) as usize
+            }
             G_MW_SEGMENT => self.segments[(offset / 4) as usize & 0xF] = w1 & 0x00FF_FFFF,
             G_MW_LIGHT_SPACE if self.normals_apart => {
                 self.light_space[(offset / 4) as usize % 12] = w1
@@ -999,18 +1020,21 @@ impl Interpreter {
             return;
         }
         match (w0 >> 16) & 0xFF {
-            0x10 => self.vtx[i].color = rgba(w1),
+            G_MWO_POINT_RGBA => self.vtx[i].color = rgba(w1),
             // Replaces the coordinate as given; the texture scale is not applied.
-            0x14 => self.vtx[i].st = [(w1 >> 16) as i16 as f32 / 32.0, w1 as i16 as f32 / 32.0],
+            G_MWO_POINT_ST => {
+                self.vtx[i].st = [(w1 >> 16) as i16 as f32 / 32.0, w1 as i16 as f32 / 32.0]
+            }
             // Screen position in quarter pixels: the vertex leaves its
             // transform and is drawn in framebuffer space.
-            0x18 => {
+            G_MWO_POINT_XYSCREEN => {
                 let t = self.rect_transform();
                 let v = &mut self.vtx[i];
                 v.transform = t;
                 v.pos = [(w1 >> 16) as i16 as f32 / 4.0, w1 as i16 as f32 / 4.0, 0.0];
             }
-            0x1C => {
+            // Screen depth: only for a vertex already in framebuffer space.
+            G_MWO_POINT_ZSCREEN => {
                 let t = self.rect_transform();
                 let v = &mut self.vtx[i];
                 if v.transform == t {
@@ -1054,7 +1078,11 @@ impl Interpreter {
         let clip: [f32; 4] = [0, 1, 2, 3].map(|j| (0..4).map(|k| eye[k] * projection[k][j]).sum());
         let lane = |word: usize, i: usize| {
             let w = self.light_space[word + i / 2];
-            (if i.is_multiple_of(2) { w >> 16 } else { w & 0xFFFF }) as u16
+            (if i.is_multiple_of(2) {
+                w >> 16
+            } else {
+                w & 0xFFFF
+            }) as u16
         };
         [0, 1, 2].map(|i| {
             let scale = f32::from(lane(0, i) as i16) + f32::from(lane(4, i)) / 65536.0;
@@ -1088,7 +1116,11 @@ impl Interpreter {
         let bilerp = (self.state.other_h >> G_MDSFT_TEXTFILT) & 3 != 0;
         // Perspective correction off: the console takes the coordinates at
         // half scale (games' billboards such as the sun are made for it).
-        let half = if self.state.other_h & G_TP_PERSP == 0 { 0.5 } else { 1.0 };
+        let half = if self.state.other_h & G_TP_PERSP == 0 {
+            0.5
+        } else {
+            1.0
+        };
         let verts = idx.map(|i| {
             let v = self.vtx[i];
             let st = v.st.map(|c| c * half);
@@ -1111,7 +1143,7 @@ impl Interpreter {
         if !self.tex_on {
             return [None; 2];
         }
-        let tlut = (self.state.other_h >> 14) & 3;
+        let tlut = self.tlut_type();
         let second = self.reads_texel1();
         [0, 1].map(|k| {
             let tile = (self.tex_tile + k) & 7;
@@ -1288,6 +1320,11 @@ impl Interpreter {
         cycle_type(self.state.other_h)
     }
 
+    /// The palette type (`G_TT_*`) of the current other modes.
+    fn tlut_type(&self) -> u32 {
+        (self.state.other_h >> G_MDSFT_TEXTLUT) & 3
+    }
+
     /// Two triangles covering `xy` (x0, y0, x1, y1 in pixels); `uv(x, y)`
     /// gives the texture coordinates at each corner.
     fn push_rect(
@@ -1310,39 +1347,44 @@ impl Interpreter {
         self.push(state, &[a, c, b, b, c, d]);
     }
 
+    /// Writes the fill colour over pixels `x0..x1`, `y0..y1` of the colour
+    /// image in RAM, as the RDP writes it: two 16-bit pixels or one 32-bit
+    /// pixel per word.
+    fn fill_rect_in_ram(&mut self, ram: &mut [u8], [x0, y0, x1, y1]: [f32; 4]) {
+        let (ax, ay, bx, by) = self.cpu_area(x0, y0, x1, y1);
+        let (a, w, siz) = self.cimg;
+        let mut dropped = false;
+        for y in ay..by {
+            for x in ax..bx {
+                let i = y * w + x;
+                let written = if siz == G_IM_SIZ_32B {
+                    put_raw(ram, a + 4 * i, &self.fill_color.to_be_bytes())
+                } else if siz == G_IM_SIZ_8B {
+                    // Four 8-bit pixels per word.
+                    put_raw(ram, a + i, &[self.fill_color.to_be_bytes()[x as usize % 4]])
+                } else {
+                    let c = if x % 2 == 0 {
+                        self.fill_color >> 16
+                    } else {
+                        self.fill_color
+                    };
+                    put_raw(ram, a + 2 * i, &(c as u16).to_be_bytes())
+                };
+                dropped |= !written;
+            }
+        }
+        if dropped {
+            self.warn(format!(
+                "fill rectangle into image {a:#010x} runs past the end of RAM: those pixels dropped"
+            ));
+        }
+    }
+
     fn fill_rect(&mut self, w0: u32, w1: u32, ram: Option<&mut [u8]>) {
         let [x1, y1, x0, y0] = rect_coords(w0, w1);
         let fill = self.cycle_type() == G_CYC_FILL;
         if let (true, Some(ram)) = (fill, ram) {
-            // The fill colour, as the RDP writes it: two 16-bit pixels or
-            // one 32-bit pixel per word.
-            let (ax, ay, bx, by) = self.cpu_area(x0, y0, x1 + 1.0, y1 + 1.0);
-            let (a, w, siz) = self.cimg;
-            let mut dropped = false;
-            for y in ay..by {
-                for x in ax..bx {
-                    let i = y * w + x;
-                    let written = if siz == 3 {
-                        put_raw(ram, a + 4 * i, &self.fill_color.to_be_bytes())
-                    } else if siz == 1 {
-                        // Four 8-bit pixels per word.
-                        put_raw(ram, a + i, &[self.fill_color.to_be_bytes()[x as usize % 4]])
-                    } else {
-                        let c = if x % 2 == 0 {
-                            self.fill_color >> 16
-                        } else {
-                            self.fill_color
-                        };
-                        put_raw(ram, a + 2 * i, &(c as u16).to_be_bytes())
-                    };
-                    dropped |= !written;
-                }
-            }
-            if dropped {
-                self.warn(format!(
-                    "fill rectangle into image {a:#010x} runs past the end of RAM: those pixels dropped"
-                ));
-            }
+            self.fill_rect_in_ram(ram, [x0, y0, x1 + 1.0, y1 + 1.0]);
         }
         if fill && self.cimg.0 == self.zimg {
             self.frame.commands.push(Command::ClearDepth);
@@ -1353,11 +1395,15 @@ impl Interpreter {
         state.geometry = 0;
         state.textures = [None; 2];
         // Fill and copy modes include the bottom-right edge.
-        let extra = if self.cycle_type() >= G_CYC_COPY { 1.0 } else { 0.0 };
+        let extra = if self.cycle_type() >= G_CYC_COPY {
+            1.0
+        } else {
+            0.0
+        };
         if fill {
             // The fill colour bypasses the combiner: draw it as the primitive
             // colour through a combiner that passes the primitive through.
-            state.prim = if self.cimg.2 == 3 {
+            state.prim = if self.cimg.2 == G_IM_SIZ_32B {
                 rgba(self.fill_color)
             } else {
                 rgba5551((self.fill_color >> 16) as u16)
@@ -1380,7 +1426,7 @@ impl Interpreter {
         let (image_y, image_h, frame_y, frame_h) = (h(8)?, h(10)?, h(12)? as i16, h(14)?);
         let image = self.phys(rd32(rdram, a + 16, at)?);
         let (fmt, siz) = (rd8(rdram, a + 22, at)?, rd8(rdram, a + 23, at)?);
-        if (fmt, siz) != (0, 2) {
+        if (u32::from(fmt), u32::from(siz)) != (G_IM_FMT_RGBA, G_IM_SIZ_16B) {
             self.warn(format!(
                 "background format {fmt}/{siz} not drawn at {at:#010x}"
             ));
@@ -1418,7 +1464,8 @@ impl Interpreter {
         state.texel_exact = true;
         state.picture = true;
         state.geometry = 0;
-        state.other_h = (state.other_h & !(3 << 20)) | 2 << 20; // copy mode
+        state.other_h =
+            (state.other_h & !(3 << G_MDSFT_CYCLETYPE)) | G_CYC_COPY << G_MDSFT_CYCLETYPE;
         state.combine = crate::combiner::TEXEL0_ONLY;
         state.textures = [Some(index), None];
         self.push_rect(
@@ -1427,6 +1474,39 @@ impl Interpreter {
             state,
         );
         Ok(())
+    }
+
+    /// Copy mode: moves texels of `tile` (from `st`, stepping by `step` per
+    /// pixel) straight into pixels `x0..x1`, `y0..y1` of the colour image
+    /// in RAM.
+    fn copy_rect_to_ram(
+        &mut self,
+        ram: &mut [u8],
+        tile: usize,
+        tlut: u32,
+        [s, t]: [f32; 2],
+        [dsdx, dtdy]: [f32; 2],
+        [x0, y0, x1, y1]: [f32; 4],
+    ) {
+        let alpha_test = self.state.other_l & 3 != 0;
+        let (ax, ay, bx, by) = self.cpu_area(x0, y0, x1, y1);
+        let (a, w, siz) = self.cimg;
+        let mut dropped = false;
+        for y in ay..by {
+            for x in ax..bx {
+                let ss = s + (x as f32 - x0) * dsdx;
+                let tt = t + (y as f32 - y0) * dtdy;
+                let c = self.tmem.texel_at(tile, ss, tt, tlut);
+                if !(alpha_test && c[3] == 0) {
+                    dropped |= !put_pixel(ram, a, siz, y * w + x, c);
+                }
+            }
+        }
+        if dropped {
+            self.warn(format!(
+                "copy rectangle into image {a:#010x} runs past the end of RAM: those pixels dropped"
+            ));
+        }
     }
 
     fn texture_rect(
@@ -1440,6 +1520,7 @@ impl Interpreter {
     ) {
         let [x1, y1, x0, y0] = rect_coords(w0, w1);
         let tile = ((w1 >> 24) & 7) as usize;
+        let tlut = self.tlut_type();
         let s = (h1 >> 16) as i16 as f32 / 32.0;
         let t = (h1 & 0xFFFF) as i16 as f32 / 32.0;
         let mut dsdx = (h2 >> 16) as i16 as f32 / 1024.0;
@@ -1451,27 +1532,7 @@ impl Interpreter {
         }
         let (x1, y1) = (x1 + extra, y1 + extra);
         if let (true, false, Some(ram)) = (copy, flip, ram) {
-            // Copy mode moves texels straight into the colour image.
-            let tlut = (self.state.other_h >> 14) & 3;
-            let alpha_test = self.state.other_l & 3 != 0;
-            let (ax, ay, bx, by) = self.cpu_area(x0, y0, x1, y1);
-            let (a, w, siz) = self.cimg;
-            let mut dropped = false;
-            for y in ay..by {
-                for x in ax..bx {
-                    let ss = s + (x as f32 - x0) * dsdx;
-                    let tt = t + (y as f32 - y0) * dtdy;
-                    let c = self.tmem.texel_at(tile, ss, tt, tlut);
-                    if !(alpha_test && c[3] == 0) {
-                        dropped |= !put_pixel(ram, a, siz, y * w + x, c);
-                    }
-                }
-            }
-            if dropped {
-                self.warn(format!(
-                    "copy rectangle into image {a:#010x} runs past the end of RAM: those pixels dropped"
-                ));
-            }
+            self.copy_rect_to_ram(ram, tile, tlut, [s, t], [dsdx, dtdy], [x0, y0, x1, y1]);
         }
         let (w, h) = if flip {
             (y1 - y0, x1 - x0)
@@ -1484,7 +1545,6 @@ impl Interpreter {
         state.texel_exact = copy
             || (dsdx.abs() == 1.0 && dtdy.abs() == 1.0 && s.fract() == 0.0 && t.fract() == 0.0);
         state.geometry = 0;
-        let tlut = (self.state.other_h >> 14) & 3;
         if copy {
             state.combine = crate::combiner::TEXEL0_ONLY;
         }
@@ -1537,6 +1597,19 @@ fn tri_indices(w: u32) -> [u32; 3] {
     [(w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF]
 }
 
+/// The four triangles of a `G_TRI4` command, each corner a 5-bit vertex
+/// number: `w0` (with the opcode's low four bits) holds the first two,
+/// the third corner of the first split across both words.
+fn tri4_indices(w0: u32, w1: u32) -> [[u32; 3]; 4] {
+    let f = |v: u32, s: u32| (v >> s) & 31;
+    [
+        [f(w0, 23), f(w0, 18), ((w0 >> 15) & 7) << 2 | w1 >> 30],
+        [f(w0, 10), f(w0, 5), f(w0, 0)],
+        [f(w1, 25), f(w1, 20), f(w1, 15)],
+        [f(w1, 10), f(w1, 5), f(w1, 0)],
+    ]
+}
+
 /// Writes `bytes` at physical `at`, if it is in RAM; returns whether it was.
 fn put_raw(ram: &mut [u8], at: u32, bytes: &[u8]) -> bool {
     let Some(d) = ram.get_mut(at as usize..at as usize + bytes.len()) else {
@@ -1549,8 +1622,8 @@ fn put_raw(ram: &mut [u8], at: u32, bytes: &[u8]) -> bool {
 /// Bytes per pixel of a colour image with pixel size code `siz`.
 fn pixel_bytes(siz: u32) -> u32 {
     match siz {
-        3 => 4,
-        1 => 1,
+        G_IM_SIZ_32B => 4,
+        G_IM_SIZ_8B => 1,
         _ => 2,
     }
 }
@@ -1559,9 +1632,9 @@ fn pixel_bytes(siz: u32) -> u32 {
 /// size code `siz` (3: 32-bit, 1: 8-bit, which keeps the red channel, else
 /// 16-bit RGBA5551). Returns whether the pixel was in RAM.
 fn put_pixel(ram: &mut [u8], image: u32, siz: u32, i: u32, c: [u8; 4]) -> bool {
-    if siz == 3 {
+    if siz == G_IM_SIZ_32B {
         put_raw(ram, image + 4 * i, &c)
-    } else if siz == 1 {
+    } else if siz == G_IM_SIZ_8B {
         put_raw(ram, image + i, &c[..1])
     } else {
         put_raw(ram, image + 2 * i, &to_rgba5551(c).to_be_bytes())
@@ -1584,11 +1657,11 @@ fn put_pixels(ram: &mut [u8], image: u32, siz: u32, px: &[u8]) -> bool {
         return fits;
     };
     match siz {
-        3 => {
+        G_IM_SIZ_32B => {
             let n = px.len().min(dst.len() / 4) * 4;
             dst[..n].copy_from_slice(&px.as_flattened()[..n]);
         }
-        1 => dst.iter_mut().zip(px).for_each(|(d, c)| *d = c[0]),
+        G_IM_SIZ_8B => dst.iter_mut().zip(px).for_each(|(d, c)| *d = c[0]),
         _ => (dst.as_chunks_mut::<2>().0.iter_mut())
             .zip(px)
             .for_each(|(d, c)| *d = to_rgba5551(*c).to_be_bytes()),
@@ -1644,6 +1717,18 @@ mod tests {
     }
 
     #[test]
+    fn tri4_corners_include_the_one_split_across_both_words() {
+        // First triangle 1, 2 and 27: 27 is 0b110_11, its high three bits
+        // in w0 bits 15-17 and its low two in w1 bits 30-31.
+        let w0 = 0x10 << 24 | 1 << 23 | 2 << 18 | 0b110 << 15 | 3 << 10 | 4 << 5 | 5;
+        let w1 = 0b11 << 30 | 6 << 25 | 7 << 20 | 8 << 15 | 9 << 10 | 10 << 5 | 31;
+        assert_eq!(
+            tri4_indices(w0, w1),
+            [[1, 2, 27], [3, 4, 5], [6, 7, 8], [9, 10, 31]]
+        );
+    }
+
+    #[test]
     fn put_pixels_matches_put_pixel_also_past_the_end_of_ram() {
         let px: Vec<u8> = (0..64 * 4).map(|k| (k * 37 + 11) as u8).collect();
         for siz in 0..4 {
@@ -1652,7 +1737,11 @@ mod tests {
                 let mut want = vec![0xA5; 1024];
                 let mut got = want.clone();
                 let fit = put_each(&mut want, image, siz, &px);
-                assert_eq!(put_pixels(&mut got, image, siz, &px), fit, "siz {siz} image {image}");
+                assert_eq!(
+                    put_pixels(&mut got, image, siz, &px),
+                    fit,
+                    "siz {siz} image {image}"
+                );
                 assert_eq!(got, want, "siz {siz} image {image}");
                 assert_eq!(fit, image <= 3, "siz {siz} image {image}");
             }

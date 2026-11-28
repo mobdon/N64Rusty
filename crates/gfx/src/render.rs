@@ -9,9 +9,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::combiner::{shader, ShaderKey, VF_BACKDROP, VF_FOG, VF_RAW, VF_STRETCH};
+use crate::combiner::{
+    shader, ShaderKey, ALPHA_TEST_BOTH, ALPHA_TEST_COMPARE, ALPHA_TEST_EDGE, ALPHA_TEST_NONE,
+    VF_BACKDROP, VF_FOG, VF_RAW, VF_STRETCH,
+};
 use crate::dl::{
     cycle_type, G_CULL_BACK, G_CULL_FRONT, G_CYC_2CYCLE, G_CYC_COPY, G_CYC_FILL, G_MDSFT_TEXTFILT,
     G_SHADING_SMOOTH, G_ZBUFFER,
@@ -32,7 +35,8 @@ pub struct Image {
 impl Image {
     /// The RGBA of the pixel at (`x`, `y`); panics outside the image.
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y * self.width + x) * 4) as usize;
+        // In usize: the index of a large image is past u32.
+        let i = (y as usize * self.width as usize + x as usize) * BYTES_PER_PIXEL as usize;
         [
             self.rgba[i],
             self.rgba[i + 1],
@@ -53,6 +57,11 @@ pub enum RenderError {
     Readback(String),
     /// A size or pixel buffer the device cannot take; nothing was drawn.
     Size(String),
+    /// The window's surface was lost (a phone app sent to the background,
+    /// a display change): configuring it again does not bring it back, so
+    /// the caller makes a new [`WindowTarget`] with
+    /// [`Renderer::window_target`], dropping the old one first.
+    SurfaceLost,
 }
 
 impl fmt::Display for RenderError {
@@ -62,6 +71,7 @@ impl fmt::Display for RenderError {
             RenderError::Device(e) => write!(f, "graphics device: {e}"),
             RenderError::Readback(e) => write!(f, "reading the image back: {e}"),
             RenderError::Size(e) => write!(f, "bad size: {e}"),
+            RenderError::SurfaceLost => write!(f, "the window's surface was lost"),
         }
     }
 }
@@ -102,6 +112,17 @@ const BL_A_SHADE: u32 = 2;
 const BL_A_ZERO: u32 = 3;
 /// Blender B input: one minus A.
 const BL_B_ONE_MINUS_A: u32 = 0;
+/// Blender B input: the memory (framebuffer) alpha.
+const BL_B_MEM_ALPHA: u32 = 1;
+/// Blender B input: one.
+const BL_B_ONE: u32 = 2;
+/// Where the first and second blender cycles' fields (B, M, A, P from the
+/// low end) start in the render mode, how far apart they are, and their
+/// mask.
+const BL_CYCLE1_SHIFT: u32 = 18;
+const BL_CYCLE2_SHIFT: u32 = 16;
+const BL_FIELD_BITS: u32 = 4;
+const BL_FIELD_MASK: u32 = 3;
 /// Geometry mode: the vertex shade alpha is the fog factor.
 const G_FOG: u32 = 0x0001_0000;
 
@@ -117,6 +138,10 @@ const Z_UPD: u32 = 0x0020;
 /// The depth mode field; [`ZMODE_DEC`] is decal.
 const ZMODE_SHIFT: u32 = 10;
 const ZMODE_DEC: u32 = 3;
+/// Depth bias for decals: with Depth32Float and a LessEqual test, a decal
+/// on its surface would fight it for the same depth, so pull it in front.
+const DECAL_BIAS_CONSTANT: i32 = -2;
+const DECAL_BIAS_SLOPE: f32 = -1.0;
 /// Coverage times alpha with alpha as coverage: the "texture edge" modes.
 const CVG_X_ALPHA_SEL: u32 = 0x3000;
 const FORCE_BL: u32 = 0x4000;
@@ -157,6 +182,12 @@ struct PipeKey {
     cull: Option<wgpu::Face>,
 }
 
+/// Input `k` (0 B, 1 M, 2 A, 3 P) of the blender cycle whose fields start
+/// at `shift` in the render mode `other_l`.
+fn blender_field(other_l: u32, shift: u32, k: u32) -> u32 {
+    (other_l >> (shift + k * BL_FIELD_BITS)) & BL_FIELD_MASK
+}
+
 fn pipe_key(s: &RenderState) -> PipeKey {
     let cycle = cycle_type(s.other_h);
     let two_cycle = cycle == G_CYC_2CYCLE;
@@ -169,15 +200,19 @@ fn pipe_key(s: &RenderState) -> PipeKey {
         s.other_l & G_AC_MASK == G_AC_THRESHOLD,
         s.other_l & CVG_X_ALPHA_SEL == CVG_X_ALPHA_SEL,
     ) {
-        (true, _, _) => 0,
-        (_, true, true) => 3,
-        (_, true, false) => 1,
-        (_, false, true) => 2,
-        _ => 0,
+        (true, _, _) => ALPHA_TEST_NONE,
+        (_, true, true) => ALPHA_TEST_BOTH,
+        (_, true, false) => ALPHA_TEST_COMPARE,
+        (_, false, true) => ALPHA_TEST_EDGE,
+        _ => ALPHA_TEST_NONE,
     };
     // In two-cycle mode the second blender cycle writes the pixel.
-    let sh = if two_cycle { 16 } else { 18 };
-    let field = |k: u32| (s.other_l >> (sh + k * 4)) & 3;
+    let shift = if two_cycle {
+        BL_CYCLE2_SHIFT
+    } else {
+        BL_CYCLE1_SHIFT
+    };
+    let field = |k: u32| blender_field(s.other_l, shift, k);
     let (b, m, a, p) = (field(0), field(1), field(2), field(3));
     let force_blend = s.other_l & FORCE_BL != 0;
     // shortcut: only "IN * A + MEM * B" blends; fog and blend-colour mixes
@@ -191,14 +226,14 @@ fn pipe_key(s: &RenderState) -> PipeKey {
         let dst = match b {
             BL_B_ONE_MINUS_A if a == BL_A_ZERO => wgpu::BlendFactor::One,
             BL_B_ONE_MINUS_A => wgpu::BlendFactor::OneMinusSrcAlpha,
-            1 | 2 => wgpu::BlendFactor::One, // memory alpha, one
+            BL_B_MEM_ALPHA | BL_B_ONE => wgpu::BlendFactor::One,
             _ => wgpu::BlendFactor::Zero,
         };
         (src, dst)
     });
     // Fogged surfaces: in two-cycle mode the first blender cycle is
     // "FOG * SHADE_A + IN * (1 - A)", the second writes the pixel as usual.
-    let first = |k: u32| (s.other_l >> (18 + k * 4)) & 3;
+    let first = |k: u32| blender_field(s.other_l, BL_CYCLE1_SHIFT, k);
     let fog = two_cycle && !s.rect && first(3) == BL_FOG && first(2) == BL_A_SHADE;
     let zbuf = if s.rect {
         s.other_l & G_ZS_PRIM != 0 // rectangles compare only with the primitive depth
@@ -293,7 +328,8 @@ pub struct Renderer {
     texture_layout: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     shaders: HashMap<ShaderKey, wgpu::ShaderModule>,
-    pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
+    /// `None` for a pipeline the device refused: its draws are skipped.
+    pipelines: HashMap<PipeKey, Option<wgpu::RenderPipeline>>,
     samplers: HashMap<(Wrap, Wrap, bool), wgpu::Sampler>,
     white: wgpu::TextureView,
     widescreen: bool,
@@ -333,7 +369,12 @@ pub struct Renderer {
     buffer_reuse: bool,
     /// See [`Renderer::set_max_height`].
     max_height: Option<u32>,
+    /// The device's first error not yet reported (see [`Gpu`]).
+    errors: DeviceErrors,
 }
+
+/// The first error a device reported that no call has returned yet.
+type DeviceErrors = Arc<Mutex<Option<String>>>;
 
 /// The size to draw a `width` x `height` place at when pictures are at
 /// most `max` lines high: the same shape, at least one pixel each way.
@@ -390,6 +431,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 
 struct Uploaded {
     view: wgpu::TextureView,
+    /// GPU bytes, with the mip chain.
     bytes: u64,
     last_used: u64,
 }
@@ -429,15 +471,21 @@ const BINDINGS_MAX: usize = 2048;
 /// A graphics device several renderers can share: open it once with
 /// [`Gpu::open`] and make each renderer on it with [`Renderer::on`], so a
 /// window and an off-screen renderer use one device instead of two.
+///
+/// Device errors (wgpu's default is to panic) are logged, and the first
+/// one is returned as [`RenderError::Device`] by the next render or
+/// present of any renderer on the device.
 #[derive(Clone)]
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
+    errors: DeviceErrors,
 }
 
 impl Gpu {
-    /// Opens a device on the first GPU or software adapter.
+    /// Opens a device on the first GPU or software adapter, with its
+    /// errors kept for the renderers on it instead of panicking.
     pub fn open() -> Result<Gpu, RenderError> {
         let adapter = adapter()?;
         let info = adapter.get_info();
@@ -449,12 +497,30 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
+        let errors = DeviceErrors::default();
+        let first = errors.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            eprintln!("warning: graphics device: {e}");
+            first
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert_with(|| e.to_string());
+        }));
         Ok(Gpu {
             device,
             queue,
             adapter_name: format!("{} ({:?})", info.name, info.backend),
+            errors,
         })
     }
+}
+
+/// What `make` returns, and the validation error it raised, caught here
+/// instead of reaching the device's error handler.
+fn captured<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> (T, Option<wgpu::Error>) {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let made = make();
+    (made, pollster::block_on(scope.pop()))
 }
 
 impl Renderer {
@@ -470,6 +536,7 @@ impl Renderer {
             device,
             queue,
             adapter_name,
+            errors,
         } = gpu.clone();
         let limits = device.limits();
         let found = TransformWindow::from_limits(
@@ -545,7 +612,18 @@ impl Renderer {
             known: HashMap::new(),
             buffer_reuse: std::env::var_os("N64RUSTY_BUFFER_REUSE").is_none_or(|v| v != "off"),
             max_height: None,
+            errors,
         }
+    }
+
+    /// The device's first error since the last call, as an error.
+    fn device_error(&self) -> Result<(), RenderError> {
+        let taken = self
+            .errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        taken.map_or(Ok(()), |e| Err(RenderError::Device(e)))
     }
 
     /// Caps the height of the picture drawn for a window (and for
@@ -621,9 +699,15 @@ impl Renderer {
         &self.adapter_name
     }
 
-    fn pipeline(&mut self, key: PipeKey) -> &wgpu::RenderPipeline {
-        if !self.pipelines.contains_key(&key) {
-            let device = &self.device;
+    /// Makes the pipeline for `key` unless it was made (or refused) before.
+    /// Its shader comes from the game's combiner settings, so the device
+    /// may refuse it: that is logged once and its draws are skipped.
+    fn pipeline(&mut self, key: PipeKey) {
+        if self.pipelines.contains_key(&key) {
+            return;
+        }
+        let device = &self.device;
+        let (pipeline, error) = captured(device, || {
             let transforms = self.window.len;
             let module = self.shaders.entry(key.shader).or_insert_with(|| {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -654,7 +738,7 @@ impl Renderer {
                 };
                 wgpu::BlendState { color: c, alpha: c }
             });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("n64"),
                 layout: Some(&self.layout),
                 vertex: wgpu::VertexState {
@@ -683,8 +767,8 @@ impl Renderer {
                     stencil: Default::default(),
                     bias: if key.decal {
                         wgpu::DepthBiasState {
-                            constant: -2,
-                            slope_scale: -1.0,
+                            constant: DECAL_BIAS_CONSTANT,
+                            slope_scale: DECAL_BIAS_SLOPE,
                             clamp: 0.0,
                         }
                     } else {
@@ -704,10 +788,19 @@ impl Renderer {
                 }),
                 multiview_mask: None,
                 cache: None,
-            });
-            self.pipelines.insert(key, pipeline);
-        }
-        &self.pipelines[&key]
+            })
+        });
+        let made = match error {
+            None => Some(pipeline),
+            Some(e) => {
+                eprintln!(
+                    "warning: draws with combiner {:#x} skipped: {e}",
+                    key.shader.combine
+                );
+                None
+            }
+        };
+        self.pipelines.insert(key, made);
     }
 
     fn sampler(&mut self, wrap: [Wrap; 2], linear: bool) -> wgpu::Sampler {
@@ -746,7 +839,9 @@ impl Renderer {
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32) -> Result<Image, RenderError> {
         self.check_size("image", width, height)?;
         let (target, encoder) = self.draw(frame, &frame.transforms, width, height);
-        self.read_back(encoder, &target)
+        let image = self.read_back(encoder, &target)?;
+        self.device_error()?;
+        Ok(image)
     }
 
     /// An error unless the device can make a `width` x `height` texture
@@ -921,33 +1016,7 @@ impl Renderer {
             ),
         };
         let shift = &data.shift;
-
-        // Per-draw uniforms.
-        let uniforms = draw_uniforms(&draws, wide, bases);
-        let ubuf = kept_buffer(
-            &self.device,
-            &self.queue,
-            &mut self.uniform_buf,
-            &uniforms,
-            wgpu::BufferUsages::UNIFORM,
-            self.buffer_reuse,
-        );
-        let binding = |binding, buffer, size| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset: 0,
-                size: wgpu::BufferSize::new(size),
-            }),
-        };
-        let ubind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniforms"),
-            layout: &self.uniform_layout,
-            entries: &[
-                binding(0, &ubuf, UNIFORM_SIZE),
-                binding(1, &xbuf, u64::from(self.window.len) * TRANSFORM_BYTES),
-            ],
-        });
+        let ubind = self.uniform_bind_group(&draws, wide, bases, &xbuf);
 
         let t1 = std::time::Instant::now();
         let views = self.upload_textures(&frame.textures);
@@ -1008,18 +1077,15 @@ impl Renderer {
                 let i = next;
                 next += 1;
                 let (key, bind) = &prepared[i];
-                let [mut x, y, w, h] = scissor(d.state.scissor, frame, width, height, wide);
-                // A HUD piece moved to the edge takes its own scissor box along.
-                let moved = shift.get(d.first as usize).copied().unwrap_or(0.0);
-                if moved != 0.0 && w < width {
-                    let px = (moved * width as f32 / 2.0).round() as i64;
-                    x = (x as i64 + px).clamp(0, (width - w) as i64) as u32;
-                }
+                let Some(pipeline) = &self.pipelines[key] else {
+                    continue;
+                };
+                let [x, y, w, h] = draw_scissor(d, frame, shift, width, height, wide);
                 if w == 0 || h == 0 {
                     continue;
                 }
                 pass.set_scissor_rect(x, y, w, h);
-                pass.set_pipeline(&self.pipelines[key]);
+                pass.set_pipeline(pipeline);
                 let base = u64::from(bases[i].unwrap_or(0));
                 pass.set_bind_group(
                     0,
@@ -1039,6 +1105,42 @@ impl Renderer {
         self.stats.draws += draws.len() as u64;
         self.stats.record_us += t0.elapsed().as_micros() as u64;
         (target, encoder)
+    }
+
+    /// The per-draw uniforms of `draws` in the kept uniform buffer, bound
+    /// with the transform buffer `xbuf`.
+    fn uniform_bind_group(
+        &mut self,
+        draws: &[&crate::Draw],
+        wide: f32,
+        bases: &[Option<u32>],
+        xbuf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let uniforms = draw_uniforms(draws, wide, bases);
+        let ubuf = kept_buffer(
+            &self.device,
+            &self.queue,
+            &mut self.uniform_buf,
+            &uniforms,
+            wgpu::BufferUsages::UNIFORM,
+            self.buffer_reuse,
+        );
+        let binding = |binding, buffer, size| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(size),
+            }),
+        };
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniforms"),
+            layout: &self.uniform_layout,
+            entries: &[
+                binding(0, &ubuf, UNIFORM_SIZE),
+                binding(1, xbuf, u64::from(self.window.len) * TRANSFORM_BYTES),
+            ],
+        })
     }
 
     /// The pipeline (made if new) and texture binding of each of `draws`,
@@ -1143,7 +1245,8 @@ impl Renderer {
                 let key = known.key;
                 let k = kept.entry(key).or_insert_with(|| Uploaded {
                     view: fresh(&mut self.stats, t),
-                    bytes: t.rgba.len() as u64,
+                    // The mip chain adds a third at most.
+                    bytes: t.rgba.len() as u64 * 4 / 3,
                     last_used: 0,
                 });
                 k.last_used = self.pictures;
@@ -1154,9 +1257,12 @@ impl Renderer {
         self.known.retain(|_, k| k.last_used + KNOWN_PICTURES > now);
         let bytes: u64 = kept.values().map(|u| u.bytes).sum();
         if kept.len() > UPLOADED_MAX || bytes > UPLOADED_MAX_BYTES {
+            let before = kept.len();
             kept.retain(|_, u| u.last_used == self.pictures);
-            // Bindings hold views of what was dropped.
-            self.bindings.clear();
+            // Bindings hold views of what was dropped, if anything was.
+            if kept.len() < before {
+                self.bindings.clear();
+            }
         }
         views
     }
@@ -1216,6 +1322,25 @@ fn scissor(s: Option<[f32; 4]>, frame: &Frame, width: u32, height: u32, wide: f3
     let (x0, x1) = (px(x0, sx, width), px(x1, sx, width));
     let (y0, y1) = (px(y0, sy, height), px(y1, sy, height));
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+/// The scissor box of draw `d` (see [`scissor`]), moved along with it when
+/// `shift` (per vertex, in clip space) moves it to the edge as a HUD piece.
+fn draw_scissor(
+    d: &crate::Draw,
+    frame: &Frame,
+    shift: &[f32],
+    width: u32,
+    height: u32,
+    wide: f32,
+) -> [u32; 4] {
+    let [mut x, y, w, h] = scissor(d.state.scissor, frame, width, height, wide);
+    let moved = shift.get(d.first as usize).copied().unwrap_or(0.0);
+    if moved != 0.0 && w < width {
+        let px = (moved * width as f32 / 2.0).round() as i64;
+        x = (x as i64 + px).clamp(0, (width - w) as i64) as u32;
+    }
+    [x, y, w, h]
 }
 
 fn target_desc(size: wgpu::Extent3d) -> wgpu::TextureDescriptor<'static> {
@@ -1339,7 +1464,7 @@ fn stretched_backgrounds(frame: &Frame, wide: f32) -> Vec<Option<(f32, f32)>> {
         .draws()
         // A pre-rendered picture has 3D drawn into it (a room around a
         // character): stretched, the two would part. It keeps its shape.
-        .filter(|d| d.state.rect && !d.state.picture && wide > 1.0)
+        .filter(|d| d.state.rect && !d.state.picture)
         .flat_map(|d| {
             let end = (d.first + d.count) as usize;
             (d.first as usize..end)
@@ -1388,70 +1513,64 @@ fn backdrops(frame: &Frame, wide: f32, at: impl Fn(&crate::Vertex) -> [f32; 4]) 
     // nine tenths of the width.
     let mut backdrop = vec![false; frame.vertices.len()];
     let mut started = false;
-    if wide > 1.0 {
-        for d in frame
-            .draws()
-            .filter(|d| d.state.color_image == frame.color_image)
-        {
-            // Fills (a clear) come before a backdrop; any other
-            // rectangle (a background picture) is the backdrop itself,
-            // and 3D after it is the scene.
-            if d.state.rect {
-                let fill =
-                    cycle_type(d.state.other_h) == G_CYC_FILL && d.state.textures[0].is_none();
-                // Only before the backdrop starts: a fill after it is
-                // part of the scene.
-                if fill && !started {
-                    continue;
-                }
-                break;
+    for d in frame
+        .draws()
+        .filter(|d| d.state.color_image == frame.color_image)
+    {
+        // Fills (a clear) come before a backdrop; any other
+        // rectangle (a background picture) is the backdrop itself,
+        // and 3D after it is the scene.
+        if d.state.rect {
+            let fill = cycle_type(d.state.other_h) == G_CYC_FILL && d.state.textures[0].is_none();
+            // Only before the backdrop starts: a fill after it is
+            // part of the scene.
+            if fill && !started {
+                continue;
             }
-            started = true;
-            let range = vertex_range(d);
-            let (mut x0, mut x1) = (1.0f32, -1.0f32);
-            for v in &frame.vertices[range.clone()] {
-                let p = at(v);
-                if p[3] > 0.0 {
-                    x0 = x0.min(p[0] / p[3]);
-                    x1 = x1.max(p[0] / p[3]);
-                }
-            }
-            if x1.min(1.0) - x0.max(-1.0) < BACKDROP_MIN_SPAN {
-                break;
-            }
-            backdrop[range].fill(true);
+            break;
         }
+        started = true;
+        let range = vertex_range(d);
+        let (mut x0, mut x1) = (1.0f32, -1.0f32);
+        for v in &frame.vertices[range.clone()] {
+            let p = at(v);
+            if p[3] > 0.0 {
+                x0 = x0.min(p[0] / p[3]);
+                x1 = x1.max(p[0] / p[3]);
+            }
+        }
+        if x1.min(1.0) - x0.max(-1.0) < BACKDROP_MIN_SPAN {
+            break;
+        }
+        backdrop[range].fill(true);
     }
     // A flat overlay facing the camera and covering the whole view (a
     // fade or a flash drawn as triangles) covers the wide view too.
-    if wide > 1.0 {
-        for d in frame
-            .draws()
-            .filter(|d| !d.state.rect && d.state.color_image == frame.color_image)
-        {
-            let range = vertex_range(d);
-            let Some(w) = frame.vertices[range.clone()].first().map(|v| at(v)[3]) else {
-                continue;
-            };
-            // Stop at the first vertex off the plane: most 3D draws are
-            // not overlays, and this keeps their vertices off the CPU.
-            let mut ps = Vec::with_capacity(range.len());
-            let flat = w > 0.0
-                && frame.vertices[range.clone()].iter().all(|v| {
-                    let p = at(v);
-                    ps.push(p);
-                    (p[3] - w).abs() <= w * OVERLAY_FLAT_W
-                });
-            let ext = |k: usize, f: fn(f32, f32) -> f32, s: f32| {
-                ps.iter().map(|p| p[k] / p[3]).fold(s, f)
-            };
-            let covers = |k| {
-                ext(k, f32::min, f32::MAX) <= -OVERLAY_EDGE
-                    && ext(k, f32::max, f32::MIN) >= OVERLAY_EDGE
-            };
-            if flat && covers(0) && covers(1) {
-                backdrop[range].fill(true);
-            }
+    for d in frame
+        .draws()
+        .filter(|d| !d.state.rect && d.state.color_image == frame.color_image)
+    {
+        let range = vertex_range(d);
+        let Some(w) = frame.vertices[range.clone()].first().map(|v| at(v)[3]) else {
+            continue;
+        };
+        // Stop at the first vertex off the plane: most 3D draws are
+        // not overlays, and this keeps their vertices off the CPU.
+        let mut ps = Vec::with_capacity(range.len());
+        let flat = w > 0.0
+            && frame.vertices[range.clone()].iter().all(|v| {
+                let p = at(v);
+                ps.push(p);
+                (p[3] - w).abs() <= w * OVERLAY_FLAT_W
+            });
+        let ext =
+            |k: usize, f: fn(f32, f32) -> f32, s: f32| ps.iter().map(|p| p[k] / p[3]).fold(s, f);
+        let covers = |k| {
+            ext(k, f32::min, f32::MAX) <= -OVERLAY_EDGE
+                && ext(k, f32::max, f32::MIN) >= OVERLAY_EDGE
+        };
+        if flat && covers(0) && covers(1) {
+            backdrop[range].fill(true);
         }
     }
     backdrop
@@ -2005,6 +2124,9 @@ pub struct WindowTarget {
     alpha: wgpu::CompositeAlphaMode,
     size: Option<(u32, u32)>,
     blit: Option<Blit>,
+    /// The texture [`Renderer::present_pixels`] shows, kept while its size
+    /// stays the same.
+    pixels: Option<wgpu::Texture>,
 }
 
 /// How a window shows its pictures, from the modes it `offers`. Mailbox
@@ -2066,6 +2188,7 @@ impl Renderer {
                 .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             size: None,
             blit: None,
+            pixels: None,
         })
     }
 
@@ -2106,7 +2229,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<(), RenderError> {
-        let Some(texture) = self.surface_texture(win, width, height) else {
+        let Some(texture) = self.surface_texture(win, width, height)? else {
             return Ok(());
         };
         let blit = win
@@ -2124,7 +2247,7 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         self.queue.present(texture);
         self.stats.submit_us += t0.elapsed().as_micros() as u64;
-        Ok(())
+        self.device_error()
     }
 
     /// Shows `w` x `h` pixels (RGBA bytes) in a window of `width` x
@@ -2141,7 +2264,7 @@ impl Renderer {
         rect: (u32, u32, u32, u32),
     ) -> Result<(), RenderError> {
         self.check_pixels(rgba, (w, h), rect)?;
-        let Some(texture) = self.surface_texture(win, width, height) else {
+        let Some(texture) = self.surface_texture(win, width, height)? else {
             return Ok(());
         };
         let size = wgpu::Extent3d {
@@ -2149,11 +2272,19 @@ impl Renderer {
             height: h,
             depth_or_array_layers: 1,
         };
-        let src = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pixels"),
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            ..target_desc(size)
-        });
+        // Shown every frame: made again only when the size changes.
+        let src = match &win.pixels {
+            Some(t) if (t.width(), t.height()) == (w, h) => t.clone(),
+            _ => {
+                let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("pixels"),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    ..target_desc(size)
+                });
+                win.pixels = Some(t.clone());
+                t
+            }
+        };
         self.queue.write_texture(
             src.as_image_copy(),
             rgba,
@@ -2175,7 +2306,7 @@ impl Renderer {
         blit.record(&self.device, &mut encoder, &src, &view, rect);
         self.queue.submit([encoder.finish()]);
         self.queue.present(texture);
-        Ok(())
+        self.device_error()
     }
 
     /// An error unless `rgba` holds exactly `w` x `h` pixels the device can
@@ -2208,16 +2339,18 @@ impl Renderer {
     }
 
     /// The window's next picture to draw into, at `width` x `height`; none
-    /// while the window cannot take one (minimised, being resized).
+    /// while the window cannot take one (minimised, being resized). An
+    /// error when the surface is lost or refused: make a new target with
+    /// [`Renderer::window_target`].
     fn surface_texture(
         &self,
         win: &mut WindowTarget,
         width: u32,
         height: u32,
-    ) -> Option<wgpu::SurfaceTexture> {
-        let max = self.device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > max || height > max {
-            return None;
+    ) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
+        // A size the device cannot take (minimised: zero) skips the frame.
+        if self.check_size("window", width, height).is_err() {
+            return Ok(None);
         }
         if win.size != Some((width, height)) {
             win.surface.configure(
@@ -2237,16 +2370,30 @@ impl Renderer {
             win.size = Some((width, height));
         }
         match win.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
+            wgpu::CurrentSurfaceTexture::Success(t) => Ok(Some(t)),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                 win.size = None; // configure again next frame
-                Some(t)
+                Ok(Some(t))
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 win.size = None;
-                None
+                Ok(None)
             }
-            _ => None,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                Ok(None)
+            }
+            // Configuring the old surface again does not bring it back.
+            wgpu::CurrentSurfaceTexture::Lost => {
+                win.size = None;
+                Err(RenderError::SurfaceLost)
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                win.size = None;
+                self.device_error()?;
+                Err(RenderError::Device(
+                    "the window's next picture failed validation".into(),
+                ))
+            }
         }
     }
 
@@ -2303,7 +2450,9 @@ impl Renderer {
             &dst.create_view(&Default::default()),
             rect,
         );
-        self.read_back(encoder, &dst)
+        let image = self.read_back(encoder, &dst)?;
+        self.device_error()?;
+        Ok(image)
     }
 }
 
@@ -2358,9 +2507,125 @@ mod tests {
     #[test]
     fn alpha_compare_keeps_texture_edge_test() {
         // Alpha compare on its own, texture edge on its own, then both.
-        assert_eq!(pipe_key(&state(0x0001)).shader.alpha_test, 1);
-        assert_eq!(pipe_key(&state(0x3000)).shader.alpha_test, 2);
-        assert_eq!(pipe_key(&state(0x3049)).shader.alpha_test, 3);
+        let test = |other_l| pipe_key(&state(other_l)).shader.alpha_test;
+        assert_eq!(test(0x0001), ALPHA_TEST_COMPARE);
+        assert_eq!(test(0x3000), ALPHA_TEST_EDGE);
+        assert_eq!(test(0x3049), ALPHA_TEST_BOTH);
+        assert_eq!(test(0), ALPHA_TEST_NONE);
+    }
+
+    /// A one-cycle render mode blending `P * A + M * B`, forced on.
+    fn blender(p: u32, a: u32, m: u32, b: u32) -> u32 {
+        let field = |k: u32, v: u32| v << (BL_CYCLE1_SHIFT + k * BL_FIELD_BITS);
+        FORCE_BL | field(0, b) | field(1, m) | field(2, a) | field(3, p)
+    }
+
+    #[test]
+    fn blend_factors_follow_the_blender() {
+        let blend = |other_l| pipe_key(&state(other_l)).blend;
+        use wgpu::BlendFactor::{One, OneMinusSrcAlpha, SrcAlpha, Zero};
+        let translucent = blender(BL_IN, BL_IN, BL_MEM, BL_B_ONE_MINUS_A);
+        assert_eq!(blend(translucent), Some((SrcAlpha, OneMinusSrcAlpha)));
+        // Additive: memory times memory alpha or one.
+        let additive = blender(BL_IN, BL_IN, BL_MEM, BL_B_ONE);
+        assert_eq!(blend(additive), Some((SrcAlpha, One)));
+        let mem_alpha = blender(BL_IN, BL_IN, BL_MEM, BL_B_MEM_ALPHA);
+        assert_eq!(blend(mem_alpha), Some((SrcAlpha, One)));
+        // A zero source with one minus zero keeps the framebuffer.
+        let zero = blender(BL_IN, BL_A_ZERO, BL_MEM, BL_B_ONE_MINUS_A);
+        assert_eq!(blend(zero), Some((Zero, One)));
+        // Not forced, or not "IN and MEM": opaque.
+        assert_eq!(blend(translucent & !FORCE_BL), None);
+        assert_eq!(blend(blender(BL_FOG, BL_IN, BL_MEM, 0)), None);
+    }
+
+    #[test]
+    fn fill_and_copy_modes_draw_plainly() {
+        for cycle in [G_CYC_FILL, G_CYC_COPY] {
+            let mut s = state(blender(BL_IN, BL_IN, BL_MEM, 0) | Z_CMP | Z_UPD | 1);
+            s.other_h = cycle << 20;
+            s.geometry = G_ZBUFFER | G_CULL_BACK;
+            let key = pipe_key(&s);
+            assert_eq!(key.blend, None, "cycle {cycle}");
+            assert!(!key.depth_test && !key.depth_write, "cycle {cycle}");
+            assert_eq!(key.cull, None, "cycle {cycle}");
+        }
+        let mut fill = state(1);
+        fill.other_h = G_CYC_FILL << 20;
+        assert_eq!(pipe_key(&fill).shader.alpha_test, ALPHA_TEST_NONE);
+    }
+
+    #[test]
+    fn rectangles_take_depth_from_the_primitive_depth_only() {
+        let mut s = state(G_ZS_PRIM | Z_CMP | Z_UPD);
+        s.rect = true;
+        let key = pipe_key(&s);
+        assert!(key.depth_test && key.depth_write);
+        // The geometry's z-buffer bit is for triangles.
+        s.other_l = Z_CMP | Z_UPD;
+        s.geometry = G_ZBUFFER;
+        let key = pipe_key(&s);
+        assert!(!key.depth_test && !key.depth_write);
+        s.rect = false;
+        assert!(pipe_key(&s).depth_test);
+    }
+
+    #[test]
+    fn decal_depth_mode_is_kept() {
+        assert!(pipe_key(&state(ZMODE_DEC << ZMODE_SHIFT)).decal);
+        assert!(!pipe_key(&state(0)).decal);
+    }
+
+    #[test]
+    fn scissor_scales_spans_narrows_and_clamps() {
+        let frame = Frame {
+            width: 320,
+            image_height: 240,
+            ..Frame::default()
+        };
+        // None: the whole target.
+        assert_eq!(scissor(None, &frame, 640, 480, 1.0), [0, 0, 640, 480]);
+        assert_eq!(
+            scissor(Some([10.0, 20.0, 170.0, 140.0]), &frame, 640, 480, 1.0),
+            [20, 40, 320, 240]
+        );
+        // Widescreen, twice as wide: a box spanning the frame spans the
+        // target, others are narrowed about the centre.
+        let border = Some([10.0, 0.0, 310.0, 240.0]);
+        assert_eq!(scissor(border, &frame, 1280, 480, 2.0), [0, 0, 1280, 480]);
+        let middle = Some([80.0, 0.0, 240.0, 240.0]);
+        assert_eq!(scissor(middle, &frame, 1280, 480, 2.0), [480, 0, 320, 480]);
+        // Out of range: clamped to the target, empty past it.
+        let big = Some([-50.0, -10.0, 1000.0, 1000.0]);
+        assert_eq!(scissor(big, &frame, 640, 480, 1.0), [0, 0, 640, 480]);
+        let past = Some([400.0, 300.0, 500.0, 400.0]);
+        assert_eq!(scissor(past, &frame, 640, 480, 1.0), [640, 480, 0, 0]);
+    }
+
+    #[test]
+    fn device_errors_are_returned_not_panics() {
+        let r = match Renderer::new() {
+            Ok(r) => r,
+            Err(e) if std::env::var_os("N64RUSTY_REQUIRE_GPU").is_none() => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let bad_shader = || {
+            r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl("not a shader".into()),
+            })
+        };
+        // Caught in a scope: it does not reach the device's handler.
+        let (_, caught) = captured(&r.device, bad_shader);
+        assert!(caught.is_some());
+        assert!(r.device_error().is_ok());
+        // Uncaught: kept by the handler and reported once.
+        drop(bad_shader());
+        assert!(matches!(r.device_error(), Err(RenderError::Device(_))));
+        assert!(r.device_error().is_ok());
     }
 
     #[test]

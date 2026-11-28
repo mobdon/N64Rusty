@@ -548,6 +548,64 @@ fn bad_lists_are_errors_or_warnings() {
     let mut it = Interpreter::new();
     it.run(&ram.bytes, addr).unwrap();
     assert_eq!(it.take_frame().warnings.len(), 1);
+
+    // Calls nested deeper than the 18-entry return stack.
+    let nested = |ram: &mut Ram, depth: u32| {
+        let mut dl = Dl::default();
+        dl.end();
+        let mut addr = ram.dl(&dl);
+        for _ in 0..depth {
+            let mut dl = Dl::default();
+            dl.call(addr).end();
+            addr = ram.dl(&dl);
+        }
+        addr
+    };
+    let deepest = nested(&mut ram, 18);
+    assert!(Interpreter::new().run(&ram.bytes, deepest).is_ok());
+    let too_deep = nested(&mut ram, 19);
+    assert!(matches!(
+        Interpreter::new().run(&ram.bytes, too_deep),
+        Err(GfxError::StackOverflow { .. })
+    ));
+
+    // A vertex pointer past RAM, partway through a list, names the command.
+    let mut dl = Dl::default();
+    dl.geometry(0, 0).vtx(0x00F0_0000, 3, 0).end();
+    let addr = ram.dl(&dl);
+    assert!(matches!(
+        Interpreter::new().run(&ram.bytes, addr),
+        Err(GfxError::OutOfRange { at, .. }) if at == addr + 8
+    ));
+
+    // Bad vertex loads, triangles and vertex edits are skipped with a warning.
+    let verts = ram.vertices(&[v(0, 0, 0, [255; 4]); 3]);
+    let more_than_end = 0x01 << 24 | 5 << 12 | 2 << 1;
+    let mut bad_load = Dl::default();
+    bad_load.raw(more_than_end, verts).end();
+    let mut bad_tri = Dl::default();
+    bad_tri.vtx(verts, 3, 0).tri(32, 0, 1).end();
+    let mut bad_modify = Dl::default();
+    bad_modify.modify_vtx(0x10, 32, 0).end();
+    for (name, dl) in [
+        ("load", bad_load),
+        ("triangle", bad_tri),
+        ("modify", bad_modify),
+    ] {
+        let addr = ram.dl(&dl);
+        let f = run(&ram, addr);
+        assert_eq!(f.warnings.len(), 1, "{name}: {:?}", f.warnings);
+        assert_eq!(f.draws().count(), 0, "{name}");
+    }
+
+    // G_BRANCH_Z goes to the address of the last G_RDPHALF_1.
+    let mut target = Dl::default();
+    target.raw(0x7700_0000, 0).end();
+    let target = ram.dl(&target);
+    let mut dl = Dl::default();
+    dl.raw(0xE1 << 24, target).raw(0x04 << 24, 0).end();
+    let addr = ram.dl(&dl);
+    assert_eq!(run(&ram, addr).warnings.len(), 1, "the branch was taken");
 }
 
 #[test]

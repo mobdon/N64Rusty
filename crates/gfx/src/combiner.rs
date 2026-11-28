@@ -59,7 +59,9 @@ impl Combiner {
     pub fn reads_texel1(self, two_cycle: bool) -> bool {
         let cycles: &[usize] = if two_cycle { &[0, 1] } else { &[1] };
         cycles.iter().any(|&c| {
-            self.color[c].contains(&2) || self.color[c][2] == 9 || self.alpha[c].contains(&2)
+            self.color[c].contains(&TEXEL1)
+                || self.color[c][2] == TEXEL1_ALPHA
+                || self.alpha[c].contains(&TEXEL1)
         })
     }
 
@@ -75,6 +77,10 @@ impl Combiner {
 // Input codes used by the built-in combiners below.
 const PRIM: u8 = 3;
 const TEXEL0: u8 = 1;
+/// Texel 1, in any colour or alpha slot.
+const TEXEL1: u8 = 2;
+/// Texel 1's alpha, in colour slot C only.
+const TEXEL1_ALPHA: u8 = 9;
 const ZERO_A: u8 = 15;
 const ZERO_C: u8 = 31;
 const ZERO_D: u8 = 7;
@@ -93,12 +99,21 @@ pub(crate) const PRIM_ONLY: u64 = pass(PRIM);
 /// Outputs texel 0; used for copy-mode texture rectangles.
 pub(crate) const TEXEL0_ONLY: u64 = pass(TEXEL0);
 
+/// [`ShaderKey::alpha_test`]: no alpha test.
+pub(crate) const ALPHA_TEST_NONE: u8 = 0;
+/// [`ShaderKey::alpha_test`]: discard below the blend colour's alpha.
+pub(crate) const ALPHA_TEST_COMPARE: u8 = 1;
+/// [`ShaderKey::alpha_test`]: discard below one half (texture edge).
+pub(crate) const ALPHA_TEST_EDGE: u8 = 2;
+/// [`ShaderKey::alpha_test`]: both, discard below the larger.
+pub(crate) const ALPHA_TEST_BOTH: u8 = 3;
+
 /// Everything that changes the generated fragment shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ShaderKey {
     pub combine: u64,
     pub two_cycle: bool,
-    /// 0 none, 1 against the blend colour's alpha, 2 at one half, 3 both.
+    /// One of the `ALPHA_TEST_*` values.
     pub alpha_test: u8,
     pub flat: bool,
     /// Magnified textures keep crisp texel edges (see [`shader`]).
@@ -157,7 +172,7 @@ pub fn fragment_shader(combine: u64, two_cycle: bool) -> String {
         ShaderKey {
             combine,
             two_cycle,
-            alpha_test: 0,
+            alpha_test: ALPHA_TEST_NONE,
             flat: false,
             sharp: false,
             fog: false,
@@ -278,9 +293,9 @@ fn fs(v: VOut) -> @location(0) vec4f {{
         );
     }
     match key.alpha_test {
-        1 => s.push_str("    if (comb.a < u.blend.a) { discard; }\n"),
-        2 => s.push_str("    if (comb.a < 0.5) { discard; }\n"),
-        3 => s.push_str("    if (comb.a < max(u.blend.a, 0.5)) { discard; }\n"),
+        ALPHA_TEST_COMPARE => s.push_str("    if (comb.a < u.blend.a) { discard; }\n"),
+        ALPHA_TEST_EDGE => s.push_str("    if (comb.a < 0.5) { discard; }\n"),
+        ALPHA_TEST_BOTH => s.push_str("    if (comb.a < max(u.blend.a, 0.5)) { discard; }\n"),
         _ => {}
     }
     if key.fog {
@@ -313,7 +328,7 @@ mod tests {
             ShaderKey {
                 combine: PRIM_ONLY,
                 two_cycle: false,
-                alpha_test: 0,
+                alpha_test: ALPHA_TEST_NONE,
                 flat: false,
                 sharp: false,
                 fog: false,
@@ -330,6 +345,25 @@ mod tests {
         let s = fragment_shader(raw, false);
         assert!(s.contains("(t0.rgb - vec3f(0.0)) * shade.rgb + vec3f(0.0)"));
         assert!(s.contains("(t0.a - 0.0) * shade.a + 0.0"));
+    }
+
+    #[test]
+    fn texel1_is_read_from_the_cycles_that_run() {
+        let none = Combiner::both([ZERO_A, ZERO_A, ZERO_C, PRIM], [ZERO_D; 4]);
+        let mut alpha_c = none;
+        alpha_c.color[1][2] = TEXEL1_ALPHA;
+        assert!(alpha_c.reads_texel1(false), "texel 1 alpha as colour C");
+        let mut alpha_only = none;
+        alpha_only.alpha[1][3] = TEXEL1;
+        assert!(alpha_only.reads_texel1(false), "texel 1 in alpha only");
+        let mut first_cycle = none;
+        first_cycle.color[0][0] = TEXEL1;
+        assert!(
+            !first_cycle.reads_texel1(false),
+            "one cycle runs cycle 1 only"
+        );
+        assert!(first_cycle.reads_texel1(true), "two cycles run both");
+        assert!(!none.reads_texel1(true));
     }
 
     #[test]

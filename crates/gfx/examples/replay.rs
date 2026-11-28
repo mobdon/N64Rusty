@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [ram, dl, out, rest @ ..] = args.as_slice() else {
         return Err(
             "usage: replay ram.bin DL out.png [--ucode ADDR] [--scale N] \
-                    [--only A-B | --skip A-B] [--textures DIR]"
+                    [--only A-B | --skip A-B] [--textures DIR] [--soft]"
                 .into(),
         );
     };

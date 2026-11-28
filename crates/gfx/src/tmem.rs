@@ -12,7 +12,10 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use crate::dl::rgba5551;
+use crate::dl::{
+    rgba5551, G_IM_FMT_CI, G_IM_FMT_IA, G_IM_FMT_RGBA, G_IM_SIZ_16B, G_IM_SIZ_32B, G_IM_SIZ_4B,
+    G_IM_SIZ_8B, G_TT_IA16, G_TT_RGBA16,
+};
 use crate::{Texture, Wrap};
 
 const MAX_SIZE: u32 = 1024;
@@ -54,7 +57,7 @@ impl Bound {
 }
 
 pub(crate) struct Tmem {
-    mem: Box<[u8; 4096]>,
+    mem: Box<[u8; TMEM_BYTES]>,
     tiles: [Tile; 8],
     image: (u32, u32, u32), // address, width, size code
     /// Decoded tiles still valid for the current frame, by (tile, palette type).
@@ -74,6 +77,8 @@ const DECODED_MAX: usize = 2048;
 const DECODED_MAX_BYTES: usize = 64 << 20;
 /// Size of TMEM; addresses wrap at it.
 const TMEM_BYTES: usize = 4096;
+/// Wraps a TMEM address.
+const TMEM_MASK: usize = TMEM_BYTES - 1;
 /// TMEM address of the palette (the upper half).
 const PALETTE_BASE: usize = 0x800;
 /// TMEM bytes per palette entry: each 16-bit entry is written four times.
@@ -103,7 +108,7 @@ impl Hasher for Fx {
 impl Default for Tmem {
     fn default() -> Self {
         Self {
-            mem: Box::new([0; 4096]),
+            mem: Box::new([0; TMEM_BYTES]),
             tiles: [Tile::default(); 8],
             image: (0, 1, 2),
             cache: HashMap::new(),
@@ -117,7 +122,7 @@ impl Default for Tmem {
 /// Bytes swapped on odd TMEM rows: 32-bit words, or for 32-bit texels
 /// (kept here as whole texels, not split into two banks) pairs of texels.
 fn odd_row_swap(siz: u32) -> usize {
-    if siz == 3 {
+    if siz == G_IM_SIZ_32B {
         8
     } else {
         4
@@ -166,7 +171,7 @@ impl Tmem {
     }
 
     fn stride(t: &Tile) -> usize {
-        t.line as usize * if t.siz == 3 { 16 } else { 8 }
+        t.line as usize * if t.siz == G_IM_SIZ_32B { 16 } else { 8 }
     }
 
     /// Copies `len` bytes of RDRAM from `src` to TMEM `dst`, stopping at the
@@ -176,7 +181,7 @@ impl Tmem {
         let mut past = None;
         for k in 0..len {
             let d = dst + k;
-            if d >= 4096 {
+            if d >= TMEM_BYTES {
                 break;
             }
             self.mem[d] = rdram.get(src + k).copied().unwrap_or_else(|| {
@@ -188,11 +193,15 @@ impl Tmem {
     }
 
     /// Swap the halves of each `2 * half` bytes in `len` bytes from `at`,
-    /// as the hardware stores odd texture rows.
+    /// as the hardware stores odd texture rows. Stops at the end of TMEM,
+    /// where [`Tmem::copy`] stops: the bytes past it were not loaded.
     fn swap_words(&mut self, at: usize, len: usize, half: usize) {
         for w in (at..at + len).step_by(2 * half) {
             for k in 0..half {
-                self.mem.swap((w + k) & 0xFFF, (w + k + half) & 0xFFF);
+                if w + k + half >= TMEM_BYTES {
+                    return;
+                }
+                self.mem.swap(w + k, w + k + half);
             }
         }
     }
@@ -260,9 +269,9 @@ impl Tmem {
     }
 
     fn palette(&self, index: u32, tlut: u32) -> [u8; 4] {
-        let a = 0x800 + (index as usize & 0xFF) * 8;
-        let c = u16::from_be_bytes([self.mem[a & 0xFFF], self.mem[(a + 1) & 0xFFF]]);
-        if tlut == 3 {
+        let a = PALETTE_BASE + (index as usize & 0xFF) * PALETTE_ENTRY;
+        let c = u16::from_be_bytes([self.mem[a & TMEM_MASK], self.mem[(a + 1) & TMEM_MASK]]);
+        if tlut == G_TT_IA16 {
             let (i, al) = ((c >> 8) as u8, c as u8);
             [i, i, i, al]
         } else {
@@ -292,7 +301,7 @@ impl Tmem {
         let bitpos = x as usize * bits(t.siz) as usize;
         // Odd rows are stored with their 32-bit words swapped.
         let swap = if y % 2 == 1 { odd_row_swap(t.siz) } else { 0 };
-        let at = |k: usize| self.mem[((row + bitpos / 8 + k) ^ swap) & 0xFFF];
+        let at = |k: usize| self.mem[((row + bitpos / 8 + k) ^ swap) & TMEM_MASK];
         let nib = || {
             if bitpos.is_multiple_of(8) {
                 at(0) >> 4
@@ -300,26 +309,29 @@ impl Tmem {
                 at(0) & 0xF
             }
         };
+        // With the palette switched on (other modes), every 4- and 8-bit
+        // texel is an index into it, whatever format the tile names: some
+        // games leave that at RGBA.
+        let indexed = t.fmt == G_IM_FMT_CI || tlut >= G_TT_RGBA16;
         match (t.fmt, t.siz) {
-            (0, 2) => rgba5551(u16::from_be_bytes([at(0), at(1)])).map(|v| (v * 255.0) as u8),
-            (0, 3) => [at(0), at(1), at(2), at(3)],
-            // With the palette switched on (other modes), every 4- and
-            // 8-bit texel is an index into it, whatever format the tile
-            // names: some games leave that at RGBA.
-            (f, 0) if f == 2 || tlut >= 2 => self.palette((t.palette << 4) | nib() as u32, tlut),
-            (f, 1) if f == 2 || tlut >= 2 => self.palette(at(0) as u32, tlut),
-            (3, 0) => {
+            (G_IM_FMT_RGBA, G_IM_SIZ_16B) => {
+                rgba5551(u16::from_be_bytes([at(0), at(1)])).map(|v| (v * 255.0) as u8)
+            }
+            (G_IM_FMT_RGBA, G_IM_SIZ_32B) => [at(0), at(1), at(2), at(3)],
+            (_, G_IM_SIZ_4B) if indexed => self.palette((t.palette << 4) | nib() as u32, tlut),
+            (_, G_IM_SIZ_8B) if indexed => self.palette(at(0) as u32, tlut),
+            (G_IM_FMT_IA, G_IM_SIZ_4B) => {
                 let n = nib();
                 let i = ((n >> 1) as u16 * 255 / 7) as u8;
                 [i, i, i, (n & 1) * 255]
             }
-            (3, 1) => {
+            (G_IM_FMT_IA, G_IM_SIZ_8B) => {
                 let (i, a) = ((at(0) >> 4) * 17, (at(0) & 0xF) * 17);
                 [i, i, i, a]
             }
-            (3, 2) => [at(0), at(0), at(0), at(1)],
-            (_, 0) => [nib() * 17; 4],
-            (_, 1) => [at(0); 4],
+            (G_IM_FMT_IA, G_IM_SIZ_16B) => [at(0), at(0), at(0), at(1)],
+            (_, G_IM_SIZ_4B) => [nib() * 17; 4],
+            (_, G_IM_SIZ_8B) => [at(0); 4],
             // YUV and unusual combinations: a loud colour so they show up.
             _ => [255, 0, 255, 255],
         }
@@ -480,15 +492,15 @@ fn texel_range(t: &Tile, size: [u32; 2]) -> (usize, usize) {
 /// The TMEM bytes `lo..hi` of the palette entries decoding `t` can read,
 /// if it goes through the palette (see [`Tmem::texel`]).
 fn palette_range(t: &Tile, tlut: u32) -> Option<(usize, usize)> {
-    if t.fmt != 2 && tlut < 2 {
+    if t.fmt != G_IM_FMT_CI && tlut < G_TT_RGBA16 {
         return None;
     }
     match t.siz {
-        0 => {
+        G_IM_SIZ_4B => {
             let lo = PALETTE_BASE + t.palette as usize * PALETTE_4BIT * PALETTE_ENTRY;
             Some((lo, lo + PALETTE_4BIT * PALETTE_ENTRY))
         }
-        1 => Some((PALETTE_BASE, TMEM_BYTES)),
+        G_IM_SIZ_8B => Some((PALETTE_BASE, TMEM_BYTES)),
         _ => None,
     }
 }
@@ -710,6 +722,23 @@ mod tests {
                 assert_eq!(got, [1, 2, 3, 4, 5, 6, 7, 8], "siz {siz} load {load:#x}");
             }
         }
+    }
+
+    /// A load running past the end of TMEM stops there: the odd-row swap
+    /// does not wrap around to bytes at the start that it never wrote.
+    #[test]
+    fn a_load_past_the_end_of_tmem_leaves_its_start_alone() {
+        let mut m = Tmem::default();
+        let start: Vec<u8> = (0..16).collect();
+        m.mem[..16].copy_from_slice(&start);
+        m.set_image(G_IM_SIZ_16B << 19 | 63, 0);
+        m.set_tile(G_IM_SIZ_16B << 19 | 0x1FC, 0);
+        // 64 16-bit texels (128 bytes) from byte 0xFE0, where 32 fit, with
+        // every other word swapped.
+        let ram = vec![1u8; 128];
+        assert_eq!(m.load_block(&ram, 0, 63 << 12 | 0x800), Ok(()));
+        assert_eq!(&m.mem[..16], &start[..]);
+        assert_eq!(&m.mem[0xFE0..], &[1; 32]);
     }
 
     /// A small clamped tile twice its mask keeps the clamp: mirrored once,
