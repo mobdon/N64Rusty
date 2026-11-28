@@ -77,6 +77,24 @@ fn canvas_size(scale: f64) -> LogicalSize<f64> {
     LogicalSize::new(W as f64 * scale, H as f64 * scale)
 }
 
+/// After turning the mod (or option) at `path` on or off: mods install at
+/// start, so a made `change` starts the game again in `window`; a failed
+/// one is said and the game goes on.
+fn restart_after_mod_change(
+    change: std::io::Result<()>,
+    path: &std::path::Path,
+    window: Arc<Window>,
+    event_loop: &ActiveEventLoop,
+) {
+    match change {
+        Ok(()) => {
+            crate::one_window::switch(window, crate::one_window::Next::Again);
+            event_loop.exit();
+        }
+        Err(e) => eprintln!("warning: turning mod {} on or off: {e}", path.display()),
+    }
+}
+
 struct App<G> {
     session: Session<G>,
     cfg: RunConfig,
@@ -142,23 +160,13 @@ impl<G: Guest> App<G> {
                 event_loop.exit();
                 return;
             }
-            Action::ToggleMod(_) | Action::ToggleModOption(..) => {
-                // Mods install at start, so the game starts again.
-                let (change, path) = match &action {
-                    Action::ToggleMod(p) => (std::fs::rename(p, crate::menu::toggled(p)), p),
-                    Action::ToggleModOption(p, name) => {
-                        (crate::menu::toggle_mod_option(p, name), p)
-                    }
-                    _ => unreachable!(),
-                };
-                match change {
-                    Ok(()) => {
-                        crate::one_window::switch(window, crate::one_window::Next::Again);
-                        event_loop.exit();
-                    }
-                    Err(e) => eprintln!("warning: turning mod {} on or off: {e}", path.display()),
-                }
-                return;
+            Action::ToggleMod(p) => {
+                let change = std::fs::rename(&p, crate::menu::toggled(&p));
+                return restart_after_mod_change(change, &p, window, event_loop);
+            }
+            Action::ToggleModOption(p, name) => {
+                let change = crate::menu::toggle_mod_option(&p, &name);
+                return restart_after_mod_change(change, &p, window, event_loop);
             }
             Action::OpenModsFolder => {
                 if let Some(dir) = crate::menu::mods_dir() {

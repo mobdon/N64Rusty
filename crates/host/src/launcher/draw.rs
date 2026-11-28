@@ -76,13 +76,26 @@ fn draw_message(c: &mut [u32], head: &str, body: &str) {
     let (x, y, w, h) = MESSAGE;
     panel(c, x, y, w, h, RED);
     text(c, centred(head.len(), 1), MESSAGE_HEAD_Y, head, GOLD, 1);
-    let body = wrap(&body.to_uppercase(), MESSAGE_COLS);
-    for (n, line) in body.iter().take(MESSAGE_LINES).enumerate() {
+    for (n, line) in message_lines(body).iter().enumerate() {
         let ly = MESSAGE_BODY_Y + n * MESSAGE_LINE;
         text(c, MESSAGE_BODY_X, ly, line, TEXT, 1);
     }
     let ok = "ENTER = OK";
     text(c, centred(ok.len(), 1), MESSAGE_OK_Y, ok, EDGE, 1);
+}
+
+/// The message body wrapped to the panel; a body too long for it ends its
+/// last shown line with "...", so the cut is seen.
+fn message_lines(body: &str) -> Vec<String> {
+    const MORE: &str = "...";
+    let mut lines = wrap(&body.to_uppercase(), MESSAGE_COLS);
+    if lines.len() > MESSAGE_LINES {
+        lines.truncate(MESSAGE_LINES);
+        let last = &mut lines[MESSAGE_LINES - 1];
+        *last = last.chars().take(MESSAGE_COLS - MORE.len()).collect();
+        last.push_str(MORE);
+    }
+    lines
 }
 
 /// A game tile at `x, y`: a cartridge in the game's color and its name on
@@ -128,6 +141,19 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_long_message_shows_it_was_cut() {
+        let short = message_lines("one line");
+        assert_eq!(short, ["ONE LINE"]);
+        let long = message_lines(&"crash\n".repeat(MESSAGE_LINES + 1));
+        assert_eq!(long.len(), MESSAGE_LINES);
+        assert_eq!(long[MESSAGE_LINES - 2], "CRASH");
+        assert_eq!(long[MESSAGE_LINES - 1], "CRASH...");
+        let wide = message_lines(&"x".repeat(MESSAGE_COLS * (MESSAGE_LINES + 1)));
+        assert_eq!(wide[MESSAGE_LINES - 1].len(), MESSAGE_COLS);
+        assert!(wide[MESSAGE_LINES - 1].ends_with("..."));
+    }
+
+    #[test]
     fn every_screen_draws() {
         let mut shots = Vec::new();
         let mut games = test_ui(Page::Games, 20);
@@ -141,6 +167,12 @@ mod tests {
             "error: no system routines found in this ROM, so it cannot run yet".into(),
         ));
         shots.push(("error", err.draw()));
+        let mut long = test_ui(Page::Games, 0);
+        long.message = Some((
+            "A HEADING WIDER THAN THE WHOLE SCREEN CAN SHOW".into(),
+            String::new(),
+        ));
+        shots.push(("long-heading", long.draw()));
         for (name, c) in shots {
             assert_eq!(c.len(), W * H);
             if let Ok(dir) = std::env::var("N64RUSTY_LAUNCHER_PPM") {

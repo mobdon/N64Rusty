@@ -80,10 +80,7 @@ fn save_to_games(cfg: &RunConfig, games: &Path, failed: &mut Vec<String>) {
             continue;
         }
         let saved = RunConfig::load(&path).and_then(|mut own| {
-            own.window.widescreen = cfg.window.widescreen;
-            own.window.console_filter = cfg.window.console_filter;
-            own.window.scale = cfg.window.scale;
-            own.window.refresh = cfg.window.refresh;
+            own.window.copy_choices_from(&cfg.window);
             own.save_window()
         });
         if let Err(e) = saved {

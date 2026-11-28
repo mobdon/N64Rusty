@@ -166,8 +166,18 @@ impl Screens {
             wh as u32,
             rect,
         );
-        if let Err(e) = r {
-            eprintln!("warning: start screen not shown: {e}");
+        match r {
+            Ok(()) => {}
+            // A new surface on the same window; the next redraw uses it.
+            Err(n64rusty_gfx::RenderError::SurfaceLost) => {
+                self.gpu = None; // a window takes one surface at a time
+                match self.window.clone().map(|w| gpu_for(&w)) {
+                    Some(Ok(g)) => self.gpu = Some(g),
+                    Some(Err(e)) => eprintln!("warning: the start screen's surface was lost: {e}"),
+                    None => {}
+                }
+            }
+            Err(e) => eprintln!("warning: start screen not shown: {e}"),
         }
     }
 
@@ -214,11 +224,7 @@ impl Screens {
     /// Starts drawing into `window` with the GPU; exits when it cannot.
     #[cfg(target_os = "android")]
     fn start_drawing(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
-        let gpu = n64rusty_gfx::Renderer::new().and_then(|r| {
-            let t = r.window_target(window.clone())?;
-            Ok((r, t))
-        });
-        match gpu {
+        match gpu_for(window) {
             Ok(g) => {
                 self.gpu = Some(g);
                 self.shown = true;
@@ -349,6 +355,10 @@ impl ApplicationHandler for Screens {
                 ..
             } => self.key(event_loop, key),
             WindowEvent::CursorMoved { position, .. } => self.point(position),
+            WindowEvent::Focused(true) => {
+                self.ui.reload_mods();
+                true
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -358,4 +368,14 @@ impl ApplicationHandler for Screens {
         };
         self.changed(changed);
     }
+}
+
+/// A renderer and a surface on `window` for the start screen (Android).
+#[cfg(target_os = "android")]
+fn gpu_for(
+    window: &Arc<Window>,
+) -> Result<(n64rusty_gfx::Renderer, n64rusty_gfx::WindowTarget), n64rusty_gfx::RenderError> {
+    let r = n64rusty_gfx::Renderer::new()?;
+    let t = r.window_target(window.clone())?;
+    Ok((r, t))
 }

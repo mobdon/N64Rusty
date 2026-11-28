@@ -5,6 +5,10 @@
 //! Tests use [`run_headless`] or [`Session`] directly: no window, no focus,
 //! no sound.
 
+// Clippy on Android flags `thread_local!` blocks that already use
+// `const { ... }` (its macro expands differently there): a false alarm.
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod config;
@@ -17,6 +21,9 @@ pub mod pad;
 pub mod script;
 pub mod session;
 pub mod window;
+
+/// File extensions of ROM files (big-endian, little-endian, byte-swapped).
+pub const ROM_EXTENSIONS: [&str; 3] = ["z64", "n64", "v64"];
 
 pub use config::RunConfig;
 pub use pad::{Pad, Pads};

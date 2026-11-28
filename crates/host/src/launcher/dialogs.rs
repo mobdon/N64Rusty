@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 
 /// Asks for a ROM file; `None` when cancelled or where there is no dialog.
 #[cfg(windows)]
-pub(super) fn open_rom() -> Option<PathBuf> {
+pub fn open_rom() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Pick your N64 ROM")
-        .add_filter("N64 ROM", &["z64", "n64", "v64"])
+        .add_filter("N64 ROM", &crate::ROM_EXTENSIONS)
         .pick_file()
 }
 
 /// No file dialog on this system.
 #[cfg(not(windows))]
-pub(super) fn open_rom() -> Option<PathBuf> {
+pub fn open_rom() -> Option<PathBuf> {
     None
 }
 

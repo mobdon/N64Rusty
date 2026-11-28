@@ -99,9 +99,10 @@ pub(super) const HELP_Y: usize = 228;
 /// The background's stars: how many.
 pub(super) const STARS: u32 = 60;
 
-/// The left edge that centres `chars` characters `k` font pixels wide.
+/// The left edge that centres `chars` characters `k` font pixels wide; the
+/// left edge itself for text wider than the canvas.
 pub(super) fn centred(chars: usize, k: usize) -> usize {
-    (W - chars * GLYPH * k) / 2
+    W.saturating_sub(chars * GLYPH * k) / 2
 }
 
 /// Tab `i`.

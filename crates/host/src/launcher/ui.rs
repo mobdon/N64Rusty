@@ -85,6 +85,9 @@ pub struct Ui {
     pub(super) settings: RunConfig,
     /// A message shown over everything: title and text.
     pub(super) message: Option<(String, String)>,
+    /// The Mods page's items as last read from the mods folder (see
+    /// [`Ui::reload_mods`]): the pointer reads the items on every move.
+    pub(super) mod_list: Vec<Item>,
 }
 
 impl Ui {
@@ -92,8 +95,18 @@ impl Ui {
     pub(super) fn items(&self) -> Vec<Item> {
         match self.page {
             Page::Games => self.game_items(),
-            Page::Mods => mod_items(mods()),
+            Page::Mods => self.mod_list.clone(),
             Page::Settings => self.setting_items(),
+        }
+    }
+
+    /// Reads the mods folder again for the Mods page, when it is shown:
+    /// on going to it, after a mod or option changes, and when the screen
+    /// gets focus back (mods may have been added by hand).
+    pub(super) fn reload_mods(&mut self) {
+        if self.page == Page::Mods {
+            self.mod_list = mod_items(mods());
+            self.sel = self.sel.min(self.mod_list.len() - 1);
         }
     }
 
@@ -118,10 +131,11 @@ impl Ui {
 
     fn setting_items(&self) -> Vec<Item> {
         let w = &self.settings.window;
-        let refresh = REFRESH
-            .iter()
-            .find(|(_, r)| *r == w.refresh)
-            .map_or("MATCH DISPLAY", |(l, _)| l);
+        let refresh = match REFRESH.iter().find(|(_, r)| *r == w.refresh) {
+            Some((label, _)) => label.to_string(),
+            // A rate written into the file by hand, not one of the choices.
+            None => w.refresh.map_or("GAME RATE".into(), |r| format!("{r} HZ")),
+        };
         let setting = |label: &str, value: String, act| Item {
             label: label.into(),
             value: Some((value, GOLD)),
@@ -146,6 +160,7 @@ impl Ui {
         if self.page != page {
             self.page = page;
             self.sel = 0;
+            self.reload_mods();
         }
     }
 
@@ -160,12 +175,14 @@ impl Ui {
                 if let Err(e) = std::fs::rename(&path, toggled(&path)) {
                     self.message = Some(("MOD NOT CHANGED".into(), e.to_string()));
                 }
+                self.reload_mods();
                 return None;
             }
             Act::ModOption(file, name) => {
                 if let Err(e) = toggle_mod_option(&file, &name) {
                     self.message = Some(("OPTION NOT CHANGED".into(), e.to_string()));
                 }
+                self.reload_mods();
                 return None;
             }
             Act::ModsFolder => {
@@ -253,7 +270,18 @@ fn mod_items(found: Vec<(PathBuf, bool)>) -> Vec<Item> {
             act: Act::Nothing,
         });
     }
-    v.truncate(LIST_ROWS - 1);
+    // Room for LIST_ROWS - 1 rows above the folder row; when there are
+    // more, the last of them says how many are not shown.
+    if v.len() > LIST_ROWS - 1 {
+        let shown = LIST_ROWS - 2;
+        let hidden = v.len() - shown;
+        v.truncate(shown);
+        v.push(Item {
+            label: format!("+{hidden} MORE"),
+            value: None,
+            act: Act::Nothing,
+        });
+    }
     v.push(Item {
         label: "OPEN MODS FOLDER".into(),
         value: None,
@@ -292,7 +320,7 @@ fn on_off(on: bool) -> (String, u32) {
 /// A screen on `page` with `games` made-up ROMs, saving nowhere.
 #[cfg(test)]
 pub(super) fn test_ui(page: Page, games: usize) -> Ui {
-    Ui {
+    let mut ui = Ui {
         page,
         sel: 0,
         games: (0..games)
@@ -300,7 +328,10 @@ pub(super) fn test_ui(page: Page, games: usize) -> Ui {
             .collect(),
         settings: RunConfig::default(),
         message: None,
-    }
+        mod_list: Vec::new(),
+    };
+    ui.reload_mods();
+    ui
 }
 
 #[cfg(test)]
@@ -359,6 +390,35 @@ mod tests {
         ];
         let labels: Vec<String> = mod_items(found).into_iter().map(|i| i.label).collect();
         assert_eq!(labels, ["a", "b", "c", "d", "OPEN MODS FOLDER"]);
+    }
+
+    #[test]
+    fn mods_past_the_rows_are_counted_not_dropped() {
+        let found: Vec<(PathBuf, bool)> = (0..LIST_ROWS + 2)
+            .map(|i| (PathBuf::from(format!("mods/m{i:02}.dll")), true))
+            .collect();
+        let items = mod_items(found);
+        assert_eq!(items.len(), LIST_ROWS);
+        assert_eq!(items[LIST_ROWS - 3].label, format!("m{:02}", LIST_ROWS - 3));
+        assert_eq!(items[LIST_ROWS - 2].label, "+4 MORE");
+        assert_eq!(items[LIST_ROWS - 2].act, Act::Nothing);
+        assert_eq!(items[LIST_ROWS - 1].act, Act::ModsFolder);
+
+        let fits: Vec<(PathBuf, bool)> = (0..LIST_ROWS - 1)
+            .map(|i| (PathBuf::from(format!("mods/m{i}.dll")), true))
+            .collect();
+        let labels: Vec<String> = mod_items(fits).into_iter().map(|i| i.label).collect();
+        assert!(!labels.iter().any(|l| l.contains("MORE")), "{labels:?}");
+        assert_eq!(labels.len(), LIST_ROWS);
+    }
+
+    #[test]
+    fn a_refresh_rate_set_by_hand_shows_as_it_is() {
+        let mut u = test_ui(Page::Settings, 0);
+        u.settings.window.refresh = Some(144.0);
+        let refresh = &u.setting_items()[1];
+        assert_eq!(refresh.act, Act::Refresh);
+        assert_eq!(refresh.value.as_ref().unwrap().0, "144 HZ");
     }
 
     #[test]

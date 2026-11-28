@@ -170,8 +170,10 @@ pub struct Controller {
     right: (f64, f64),
     triggers: (f64, f64),
     hat: (f64, f64),
-    /// The direction last turned into a start screen key.
-    menu_dir: Option<KeyCode>,
+    /// The direction the left stick, and the D-pad axis, were last pushed
+    /// on the start screen: each fires a key only on a new push of its own.
+    stick_dir: Option<KeyCode>,
+    hat_dir: Option<KeyCode>,
     /// The View button was pressed: the start screen, in place of
     /// the menu bar a computer has.
     start_screen: bool,
@@ -300,8 +302,13 @@ impl Controller {
                 } else {
                     None
                 };
-                let new = dir.filter(|d| self.menu_dir != Some(*d));
-                self.menu_dir = dir;
+                let last = if t.id == HAT {
+                    &mut self.hat_dir
+                } else {
+                    &mut self.stick_dir
+                };
+                let new = dir.filter(|d| *last != Some(*d));
+                *last = dir;
                 new
             }
             _ => None,
@@ -373,6 +380,49 @@ mod tests {
         c.release_all();
         assert_eq!(c.pad(), Pad::default());
         assert!(c.wants_start_screen(), "a pending start screen was lost");
+    }
+
+    /// A stick movement to `x, y` from the touch id `id`.
+    fn moved(id: u64, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Touch(winit::event::Touch {
+            device_id: winit::event::DeviceId::dummy(),
+            phase: TouchPhase::Moved,
+            location: winit::dpi::PhysicalPosition::new(x, y),
+            force: None,
+            id,
+        })
+    }
+
+    #[test]
+    fn a_held_push_fires_once_and_a_new_push_again() {
+        const LEFT_STICK: u64 = 0;
+        let mut c = Controller::default();
+        assert_eq!(
+            c.menu_key(&moved(LEFT_STICK, 0.0, 1.0)),
+            Some(KeyCode::KeyS)
+        );
+        assert_eq!(c.menu_key(&moved(LEFT_STICK, 0.1, 1.0)), None);
+        assert_eq!(c.menu_key(&moved(LEFT_STICK, 0.0, 0.0)), None);
+        assert_eq!(
+            c.menu_key(&moved(LEFT_STICK, 0.0, 1.0)),
+            Some(KeyCode::KeyS)
+        );
+    }
+
+    #[test]
+    fn the_stick_and_the_d_pad_axis_do_not_repeat_each_other() {
+        const LEFT_STICK: u64 = 0;
+        let mut c = Controller::default();
+        assert_eq!(c.menu_key(&moved(HAT, 1.0, 0.0)), Some(KeyCode::KeyD));
+        // A resting stick must not let the held D-pad fire again.
+        assert_eq!(c.menu_key(&moved(LEFT_STICK, 0.0, 0.0)), None);
+        assert_eq!(c.menu_key(&moved(HAT, 1.0, 0.0)), None);
+        assert_eq!(
+            c.menu_key(&moved(LEFT_STICK, 1.0, 0.0)),
+            Some(KeyCode::KeyD)
+        );
+        assert_eq!(c.menu_key(&moved(HAT, 1.0, 0.0)), None);
+        assert_eq!(c.menu_key(&moved(RIGHT_STICK, 0.0, 1.0)), None);
     }
 
     #[test]

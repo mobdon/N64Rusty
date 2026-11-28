@@ -149,11 +149,17 @@ pub fn recent_roms() -> Vec<std::path::PathBuf> {
     };
     // last-rom.txt: the one ROM older players remembered.
     let read = |f| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
-    let (list, old) = (read("recent.txt"), read("last-rom.txt"));
+    merge_recent(&read("recent.txt"), &read("last-rom.txt"))
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+/// The paths in `list`, in order, then those in `old` that `list` lacks.
+fn merge_recent(list: &str, old: &str) -> Vec<std::path::PathBuf> {
     list.lines()
         .chain(old.lines().filter(|l| !list.lines().any(|r| r == *l)))
         .map(std::path::PathBuf::from)
-        .filter(|p| p.is_file())
         .collect()
 }
 
@@ -225,6 +231,29 @@ mod imp {
         CheckMenuItem::new(label, true, false, None)
     }
 
+    /// `name` as a menu label: Windows reads '&' as a shortcut marker.
+    fn menu_label(name: &str) -> String {
+        name.replace('&', "&&")
+    }
+
+    /// Each option of each mod in `found`: item (greyed out while its mod is
+    /// off), options file, option name.
+    fn option_items(
+        found: Vec<(std::path::PathBuf, bool)>,
+    ) -> Vec<(CheckMenuItem, std::path::PathBuf, String)> {
+        found
+            .into_iter()
+            .flat_map(|(p, on)| {
+                let file = mod_options_file(&p);
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                mod_options(&text).into_iter().map(move |(k, v)| {
+                    let label = format!("    {}", menu_label(&k));
+                    (CheckMenuItem::new(label, on, v, None), file.clone(), k)
+                })
+            })
+            .collect()
+    }
+
     impl Menu {
         /// Adds the menu bar to `window`, ticked as `cfg` says; with
         /// `start_screen` (a program with one, the player) the Game menu also
@@ -245,12 +274,7 @@ mod imp {
                 games: recent_roms()
                     .into_iter()
                     .map(|p| {
-                        // Windows reads '&' as a shortcut marker.
-                        let name = p
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .replace('&', "&&");
+                        let name = menu_label(&p.file_stem().unwrap_or_default().to_string_lossy());
                         (MenuItem::new(name, true, None), p)
                     })
                     .collect(),
@@ -270,70 +294,17 @@ mod imp {
                 mods: found
                     .iter()
                     .map(|(p, on)| {
-                        let name = mod_name(p).replace('&', "&&");
+                        let name = menu_label(&mod_name(p));
                         (CheckMenuItem::new(name, true, *on, None), p.clone())
                     })
                     .collect(),
-                mod_options: found
-                    .into_iter()
-                    .flat_map(|(p, on)| {
-                        let file = mod_options_file(&p);
-                        let text = std::fs::read_to_string(&file).unwrap_or_default();
-                        mod_options(&text).into_iter().map(move |(k, v)| {
-                            let label = format!("    {}", k.replace('&', "&&"));
-                            (CheckMenuItem::new(label, on, v, None), file.clone(), k)
-                        })
-                    })
-                    .collect(),
+                mod_options: option_items(found),
                 mods_folder: MenuItem::new("Open mods folder", true, None),
             };
-            let sep0 = PredefinedMenuItem::separator();
-            let mut game: Vec<&dyn muda::IsMenuItem> = vec![&m.open];
-            if start_screen {
-                game.insert(0, &m.list);
-            }
-            if !m.games.is_empty() {
-                game.push(&sep0);
-            }
-            game.extend(m.games.iter().map(|(i, _)| i as &dyn muda::IsMenuItem));
-            let game = Submenu::with_items("Game", true, &game).ok()?;
-            let refresh: Vec<&dyn muda::IsMenuItem> = m
-                .refresh
-                .iter()
-                .map(|i| i as &dyn muda::IsMenuItem)
-                .collect();
-            let sep = PredefinedMenuItem::separator();
-            let sep2 = PredefinedMenuItem::separator();
-            let mut view: Vec<&dyn muda::IsMenuItem> =
-                vec![&m.wide, &m.normal, &sep, &m.crisp, &m.console, &sep2];
-            view.extend(m.scales.iter().map(|i| i as &dyn muda::IsMenuItem));
-            view.push(&m.full);
-            let sep4 = PredefinedMenuItem::separator();
-            if start_screen {
-                view.extend([&sep4 as &dyn muda::IsMenuItem, &m.settings_page]);
-            }
-            let refresh = Submenu::with_items("Refresh", true, &refresh).ok()?;
-            let view = Submenu::with_items("View", true, &view).ok()?;
-            let sep3 = PredefinedMenuItem::separator();
-            let mut modm: Vec<&dyn muda::IsMenuItem> = Vec::new();
-            for (i, p) in &m.mods {
-                modm.push(i);
-                let file = mod_options_file(p);
-                modm.extend(
-                    m.mod_options
-                        .iter()
-                        .filter(|(_, f, _)| *f == file)
-                        .map(|(o, _, _)| o as &dyn muda::IsMenuItem),
-                );
-            }
-            if !m.mods.is_empty() {
-                modm.push(&sep3);
-            }
-            modm.push(&m.mods_folder);
-            if start_screen {
-                modm.push(&m.mods_page);
-            }
-            let modm = Submenu::with_items("Mods", true, &modm).ok()?;
+            let game = m.game_menu(start_screen)?;
+            let refresh = m.refresh_menu()?;
+            let view = m.view_menu(start_screen)?;
+            let modm = m.mods_menu(start_screen)?;
             m._bar.append_items(&[&game, &refresh, &view, &modm]).ok()?;
             // SAFETY: the window outlives the menu, which the app drops first.
             unsafe {
@@ -343,6 +314,78 @@ mod imp {
             .ok()?;
             m.show(cfg);
             Some(m)
+        }
+
+        /// The Game menu: "All games..." with `start_screen`, "Open ROM...",
+        /// then the ROMs played before.
+        fn game_menu(&self, start_screen: bool) -> Option<Submenu> {
+            let separator = PredefinedMenuItem::separator();
+            let mut items: Vec<&dyn muda::IsMenuItem> = vec![&self.open];
+            if start_screen {
+                items.insert(0, &self.list);
+            }
+            if !self.games.is_empty() {
+                items.push(&separator);
+            }
+            items.extend(self.games.iter().map(|(i, _)| i as &dyn muda::IsMenuItem));
+            Submenu::with_items("Game", true, &items).ok()
+        }
+
+        /// The Refresh menu: one choice per [`REFRESH`] rate.
+        fn refresh_menu(&self) -> Option<Submenu> {
+            let items: Vec<&dyn muda::IsMenuItem> = self
+                .refresh
+                .iter()
+                .map(|i| i as &dyn muda::IsMenuItem)
+                .collect();
+            Submenu::with_items("Refresh", true, &items).ok()
+        }
+
+        /// The View menu: picture shape, textures, window sizes, full screen,
+        /// and the settings screen with `start_screen`.
+        fn view_menu(&self, start_screen: bool) -> Option<Submenu> {
+            let after_shape = PredefinedMenuItem::separator();
+            let after_textures = PredefinedMenuItem::separator();
+            let before_screen = PredefinedMenuItem::separator();
+            let mut items: Vec<&dyn muda::IsMenuItem> = vec![
+                &self.wide,
+                &self.normal,
+                &after_shape,
+                &self.crisp,
+                &self.console,
+                &after_textures,
+            ];
+            items.extend(self.scales.iter().map(|i| i as &dyn muda::IsMenuItem));
+            items.push(&self.full);
+            if start_screen {
+                items.extend([&before_screen as &dyn muda::IsMenuItem, &self.settings_page]);
+            }
+            Submenu::with_items("View", true, &items).ok()
+        }
+
+        /// The Mods menu: each mod followed by its options, the mods folder,
+        /// and the mods screen with `start_screen`.
+        fn mods_menu(&self, start_screen: bool) -> Option<Submenu> {
+            let separator = PredefinedMenuItem::separator();
+            let mut items: Vec<&dyn muda::IsMenuItem> = Vec::new();
+            for (i, p) in &self.mods {
+                items.push(i);
+                let file = mod_options_file(p);
+                items.extend(
+                    self.mod_options
+                        .iter()
+                        .filter(|(_, f, _)| *f == file)
+                        .map(|(o, _, _)| o as &dyn muda::IsMenuItem),
+                );
+            }
+            if !self.mods.is_empty() {
+                items.push(&separator);
+            }
+            items.push(&self.mods_folder);
+            if start_screen {
+                items.push(&self.mods_page);
+            }
+            Submenu::with_items("Mods", true, &items).ok()
         }
 
         /// The next menu choice, if one was made.
@@ -358,10 +401,7 @@ mod imp {
                 }
             }
             if id == *self.open.id() {
-                let rom = rfd::FileDialog::new()
-                    .set_title("Pick your N64 ROM")
-                    .add_filter("N64 ROM", &["z64", "n64", "v64"])
-                    .pick_file()?;
+                let rom = crate::launcher::open_rom()?;
                 return Some(Action::OpenRom(rom));
             }
             if let Some((_, rom)) = self.games.iter().find(|(i, _)| *i.id() == id) {
@@ -405,8 +445,26 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{flip_mod_option, mod_options, mod_options_file, toggle_mod_option, toggled};
-    use std::path::Path;
+    use super::{
+        flip_mod_option, merge_recent, mod_options, mod_options_file, toggle_mod_option, toggled,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn recent_roms_keep_order_and_add_the_old_one_once() {
+        let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            merge_recent("b.z64\na.z64\n", "a.z64\n"),
+            paths(&["b.z64", "a.z64"])
+        );
+        assert_eq!(
+            merge_recent("b.z64\n", "old.z64\n"),
+            paths(&["b.z64", "old.z64"])
+        );
+        assert_eq!(merge_recent("", "old.z64"), paths(&["old.z64"]));
+        assert_eq!(merge_recent("b.z64", ""), paths(&["b.z64"]));
+        assert!(merge_recent("", "").is_empty());
+    }
 
     #[test]
     fn toggling_an_option_keeps_other_lines() {

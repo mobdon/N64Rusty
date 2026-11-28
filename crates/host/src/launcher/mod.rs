@@ -22,6 +22,7 @@ mod ui;
 use std::path::PathBuf;
 
 pub(crate) use dialogs::open_folder;
+pub use dialogs::open_rom;
 pub use icon::icon;
 pub use layout::{H, W};
 pub use palette::{BG, EDGE, GOLD, GREEN, PANEL, RED, SKY, TEXT};
@@ -35,13 +36,15 @@ use screens::Screens;
 /// are said first, over the page.
 pub fn pick(roms: &[PathBuf], page: Page) -> Option<PathBuf> {
     let (settings, error) = settings::load_settings();
-    let ui = Ui {
+    let mut ui = Ui {
         page,
         sel: 0,
         games: roms.to_vec(),
         settings,
         message: error.map(|e| ("SETTINGS NOT READ".into(), e)),
+        mod_list: Vec::new(),
     };
+    ui.reload_mods();
     run(ui)
 }
 
@@ -54,6 +57,7 @@ pub fn message(head: &str, body: &str) -> bool {
         games: Vec::new(),
         settings: RunConfig::default(),
         message: Some((head.to_uppercase(), body.to_string())),
+        mod_list: Vec::new(),
     };
     let mut app = Screens::new(ui, true);
     let shown = crate::one_window::run(&mut app).is_ok() && app.shown;

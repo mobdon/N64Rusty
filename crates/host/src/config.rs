@@ -115,6 +115,16 @@ impl WindowConfig {
         };
         (r > frame_rate + 1.0).then_some(r)
     }
+
+    /// Takes the choices the screens and menu save from `other`: the same
+    /// keys [`RunConfig::save_window`] writes. A new saved choice goes in
+    /// both.
+    pub fn copy_choices_from(&mut self, other: &WindowConfig) {
+        self.widescreen = other.widescreen;
+        self.console_filter = other.console_filter;
+        self.scale = other.scale;
+        self.refresh = other.refresh;
+    }
 }
 
 /// The default `refresh`: the display's rate on PC; once per game frame
@@ -128,6 +138,16 @@ pub const DEFAULT_REFRESH: Option<f64> = if cfg!(target_os = "android") {
 
 /// The lowest `max_render_height`: the console's own picture height.
 pub const MIN_RENDER_HEIGHT: u32 = 240;
+
+/// The largest window `scale`, as a multiple of 320x240.
+const MAX_SCALE: u32 = 16;
+/// The highest `frame_rate` and window `refresh`, in Hz; the lowest is 1.
+const MAX_RATE: f64 = 1000.0;
+/// A pad's `deadzone`: from 0 up to, not including, this.
+const MAX_DEADZONE: f32 = 0.9;
+/// A pad's `sensitivity`: from the first to the second.
+const MIN_SENSITIVITY: f32 = 0.1;
+const MAX_SENSITIVITY: f32 = 4.0;
 
 impl Default for WindowConfig {
     fn default() -> Self {
@@ -266,15 +286,15 @@ impl RunConfig {
             ..RunConfig::default()
         };
         if let Some(rate) = raw.frame_rate {
-            if !(rate.is_finite() && (1.0..=1000.0).contains(&rate)) {
-                return Err(format!("frame_rate {rate} is not between 1 and 1000"));
+            if !(rate.is_finite() && (1.0..=MAX_RATE).contains(&rate)) {
+                return Err(format!("frame_rate {rate} is not between 1 and {MAX_RATE}"));
             }
             cfg.frame_rate = rate;
         }
         if let Some(r) = cfg.window.refresh {
-            if !(r == 0.0 || r.is_finite() && (1.0..=1000.0).contains(&r)) {
+            if !(r == 0.0 || r.is_finite() && (1.0..=MAX_RATE).contains(&r)) {
                 return Err(format!(
-                    "window refresh {r} is not 0 (the display's rate) or between 1 and 1000"
+                    "window refresh {r} is not 0 (the display's rate) or between 1 and {MAX_RATE}"
                 ));
             }
         }
@@ -296,8 +316,11 @@ impl RunConfig {
                 ));
             }
         }
-        if !(1..=16).contains(&cfg.window.scale) {
-            return Err(format!("window scale {} is not 1 to 16", cfg.window.scale));
+        if !(1..=MAX_SCALE).contains(&cfg.window.scale) {
+            return Err(format!(
+                "window scale {} is not 1 to {MAX_SCALE}",
+                cfg.window.scale
+            ));
         }
         // The debug port drives the whole program: never offer it to the network.
         if cfg.debug_port.is_some_and(|a| !a.ip().is_loopback()) {
@@ -373,14 +396,16 @@ fn port(raw: RawPort) -> Result<PortConfig, String> {
             .collect::<Result<_, String>>()?;
     }
     if let Some(d) = raw.deadzone {
-        if !(0.0..0.9).contains(&d) {
-            return Err(format!("deadzone {d} is not from 0 to 0.9"));
+        if !(0.0..MAX_DEADZONE).contains(&d) {
+            return Err(format!("deadzone {d} is not from 0 to {MAX_DEADZONE}"));
         }
         port.pad.deadzone = d;
     }
     if let Some(k) = raw.sensitivity {
-        if !(0.1..=4.0).contains(&k) {
-            return Err(format!("sensitivity {k} is not from 0.1 to 4"));
+        if !(MIN_SENSITIVITY..=MAX_SENSITIVITY).contains(&k) {
+            return Err(format!(
+                "sensitivity {k} is not from {MIN_SENSITIVITY} to {MAX_SENSITIVITY}"
+            ));
         }
         port.pad.sensitivity = k;
     }
