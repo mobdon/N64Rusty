@@ -117,24 +117,42 @@ fn jal_target(w: u32) -> Option<u32> {
     (w >> 26 == 3).then_some(0x8000_0000 | (w & 0x03FF_FFFF) << 2)
 }
 
+/// One fingerprint line as ((length, hash), meaning), or `None` when it is
+/// not one of the two forms [`make`] writes.
+fn parse_print(line: &str) -> Option<((usize, u64), Meaning<'_>)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let (print, what) = match f[..] {
+        ["call", len, h, off, n] => ((len, h), off.parse().map(|o| Err((o, n)))),
+        [n, len, h] => ((len, h), Ok(Ok(n))),
+        _ => return None,
+    };
+    let (Ok(len), Ok(h), Ok(what)) = (print.0.parse(), u64::from_str_radix(print.1, 16), what)
+    else {
+        return None;
+    };
+    Some(((len, h), what))
+}
+
 /// Finds routines from fingerprint lines in `code` (words loaded at
 /// `base`): a name is given an address when everything that points at it
 /// (its own fingerprints, calls from matched callers) points at one
-/// address, and no other name is given that address.
+/// address, and no other name is given that address. Blank lines are
+/// allowed; other lines that do not parse are skipped with one warning.
 pub fn find(prints: &str, code: &[u32], base: u32) -> BTreeMap<u32, String> {
     let mut by_print: HashMap<(usize, u64), Vec<Meaning>> = HashMap::new();
-    for line in prints.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        let (print, what) = match f[..] {
-            ["call", len, h, off, n] => ((len, h), off.parse().map(|o| Err((o, n)))),
-            [n, len, h] => ((len, h), Ok(Ok(n))),
-            _ => continue,
-        };
-        let (Ok(len), Ok(h), Ok(what)) = (print.0.parse(), u64::from_str_radix(print.1, 16), what)
-        else {
-            continue;
-        };
-        by_print.entry((len, h)).or_default().push(what);
+    let mut bad: Vec<usize> = Vec::new();
+    for (k, line) in prints.lines().enumerate() {
+        match parse_print(line) {
+            Some((print, what)) => by_print.entry(print).or_default().push(what),
+            None if line.trim().is_empty() => {}
+            None => bad.push(k + 1),
+        }
+    }
+    if let Some(first) = bad.first() {
+        eprintln!(
+            "warning: {} fingerprint line(s) could not be read and were skipped (first: line {first})",
+            bad.len()
+        );
     }
     let max = by_print.keys().map(|k| k.0).max().unwrap_or(0);
     // Name to address to (own fingerprint matches, caller matches).
@@ -242,5 +260,87 @@ mod tests {
         let mut target = vec![0x03E0_0008, 0];
         target.extend(program(B + 48));
         assert_eq!(find(&prints, &target, B)[&(B + 48)], "g");
+    }
+
+    #[test]
+    fn masked_keeps_sp_offsets_and_clears_relocated_fields() {
+        // lw v0,0x10(sp) and addiu sp,sp,-24 keep their offsets.
+        assert_eq!(masked(0x8FA2_0010), 0x8FA2_0010);
+        assert_eq!(masked(0x27BD_FFE8), 0x27BD_FFE8);
+        // lw v0,0x10(a0) and addiu v0,a0,5 lose theirs.
+        assert_eq!(masked(0x8C82_0010), 0x8C82_0000);
+        assert_eq!(masked(0x2482_0005), 0x2482_0000);
+        // j and jal lose the target, lui the value.
+        assert_eq!(masked(0x0812_3456), 0x0800_0000);
+        assert_eq!(masked(0x0C12_3456), 0x0C00_0000);
+        assert_eq!(masked(0x3C04_1234), 0x3C04_0000);
+        // Register forms are unchanged (addu v0,a0,a1).
+        assert_eq!(masked(0x0085_1021), 0x0085_1021);
+    }
+
+    #[test]
+    fn starts_function_after_a_return_and_padding_or_a_jump() {
+        const X: u32 = 0x2402_0001;
+        // jr ra ; delay slot ; padding ; X
+        let w = [JR_RA, X, 0, 0, X];
+        assert!(starts_function(&w, 0));
+        assert!(starts_function(&w, 2), "right after the delay slot");
+        assert!(starts_function(&w, 4), "past the padding");
+        assert!(!starts_function(&w, 1), "the delay slot");
+        // j ; delay slot ; X
+        assert!(starts_function(&[0x0812_3456, X, X], 2));
+        assert!(!starts_function(&[X, X, X], 2));
+    }
+
+    #[test]
+    fn a_name_whose_callers_tie_stays_unassigned() {
+        const B: u32 = 0x8000_0400;
+        let jal = |t: u32| 0x0C00_0000 | (t & 0x0FFF_FFFF) >> 2;
+        // As finds_a_short_routine_through_its_caller, with the caller found
+        // twice, each copy calling a different address once.
+        let program = |g: u32| {
+            let mut v = vec![
+                0x27BD_FFE8,
+                0xAFBF_0014,
+                0x2404_0001,
+                0x2405_0002,
+                0x2406_0003,
+            ];
+            v.extend([jal(g), 0, 0x8FBF_0014, 0x03E0_0008, 0x27BD_0018]);
+            v.extend([0x03E0_0008, 0x2402_0001]);
+            v
+        };
+        let names = [(B, "c".to_string()), (B + 40, "g".to_string())]
+            .into_iter()
+            .collect();
+        let prints = make(&program(B + 40), B, &names, &["g".to_string()].into());
+        let mut target = vec![0x03E0_0008, 0];
+        target.extend(program(B + 48));
+        target.extend(program(B + 96));
+        assert!(find(&prints, &target, B).is_empty());
+    }
+
+    #[test]
+    fn malformed_fingerprint_lines_are_skipped_and_blank_lines_allowed() {
+        assert!(parse_print("f 12").is_none(), "truncated");
+        assert!(
+            parse_print("f twelve 00ff").is_none(),
+            "length not a number"
+        );
+        assert!(
+            parse_print("call 10 00ff x g").is_none(),
+            "offset not a number"
+        );
+        assert_eq!(parse_print("f 12 00ff"), Some(((12, 0xFF), Ok("f"))));
+        assert_eq!(
+            parse_print("call 10 00ff 5 g"),
+            Some(((10, 0xFF), Err((5, "g"))))
+        );
+        // A good line among bad and blank ones still names its routine.
+        const B: u32 = 0x8000_0400;
+        let code = [0x2402_0001, 0x2403_0002, 0x2404_0003, 0x2405_0004, JR_RA, 0];
+        let h = code.iter().fold(SEED, |h, &w| step(h, masked(w)));
+        let prints = format!("\nf 6\n\nf 6 {h:016x}\nnot a line at all\n");
+        assert_eq!(find(&prints, &code, B)[&B], "f");
     }
 }

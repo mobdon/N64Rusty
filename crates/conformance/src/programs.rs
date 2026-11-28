@@ -27,6 +27,9 @@ pub struct Program {
     pub funcs: Vec<(u32, Vec<u32>)>,
     /// Registers given fixed values (sign-extended) instead of random ones.
     pub fixed: Vec<(u32, u32)>,
+    /// Extra block starts in the entry function: the register jump targets
+    /// (jump table cases) that discovery would find.
+    pub jump_targets: Vec<u32>,
 }
 
 fn single(name: String, body: Vec<u32>) -> Program {
@@ -36,6 +39,7 @@ fn single(name: String, body: Vec<u32>) -> Program {
         name,
         funcs: vec![(CODE, words)],
         fixed: vec![],
+        jump_targets: vec![],
     }
 }
 
@@ -47,8 +51,25 @@ fn mem(name: String, body: Vec<u32>) -> Program {
 
 /// Every synthetic program, in the order the build script translates them.
 pub fn all() -> Vec<Program> {
-    let mut v = Vec::new();
+    [
+        alu_programs(),
+        shift_programs(),
+        muldiv_programs(),
+        immediate_programs(),
+        load_store_programs(),
+        unaligned_programs(),
+        branch_programs(),
+        jump_programs(),
+        float_programs(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
 
+/// Three-register ALU and variable shifts.
+fn alu_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Three-register ALU and variable shifts, including writes to $zero and
     // a destination that is also a source.
     let three = [
@@ -82,6 +103,12 @@ pub fn all() -> Vec<Program> {
         }
     }
 
+    v
+}
+
+/// Shifts by an immediate.
+fn shift_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Shifts by an immediate.
     let shifts = [
         ("sll", 0x00),
@@ -103,6 +130,12 @@ pub fn all() -> Vec<Program> {
         }
     }
 
+    v
+}
+
+/// Multiply and divide, and the HI and LO moves.
+fn muldiv_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Multiply and divide, read back through HI and LO.
     let muldiv = [
         ("mult", 0x18),
@@ -131,6 +164,12 @@ pub fn all() -> Vec<Program> {
         vec![rtype(0x11, 4, 0, 0, 0), rtype(0x13, 5, 0, 0, 0)],
     ));
 
+    v
+}
+
+/// Immediate ALU.
+fn immediate_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Immediate ALU.
     let imms = [
         ("addi", 0x08),
@@ -155,6 +194,12 @@ pub fn all() -> Vec<Program> {
         }
     }
 
+    v
+}
+
+/// Aligned loads and stores.
+fn load_store_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Aligned loads and stores.
     let loads = [
         ("lb", 0x20, 1),
@@ -181,6 +226,12 @@ pub fn all() -> Vec<Program> {
         }
     }
 
+    v
+}
+
+/// Unaligned loads and stores, CACHE and SYNC.
+fn unaligned_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Unaligned loads and stores, every byte offset.
     let unaligned = [
         ("lwl", 0x22),
@@ -224,6 +275,12 @@ pub fn all() -> Vec<Program> {
         vec![itype(0x2F, 4, 0, 0), 0x0F],
     ));
 
+    v
+}
+
+/// Conditional branches, loops and branches into delay slots.
+fn branch_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Conditional branches. The delay slot changes the register the
     // condition reads, so reading it after the delay slot would show.
     // $ra is saved in $9 first because the linking forms overwrite it.
@@ -268,6 +325,7 @@ pub fn all() -> Vec<Program> {
                     ],
                 )],
                 fixed,
+                jump_targets: vec![],
             });
         }
     }
@@ -287,6 +345,7 @@ pub fn all() -> Vec<Program> {
             (CALLEE, vec![addiu(3, 0, 2), jr(RA), NOP]),
         ],
         fixed: vec![],
+        jump_targets: vec![],
     });
 
     // A counted loop whose counter is decremented in the delay slot.
@@ -315,6 +374,12 @@ pub fn all() -> Vec<Program> {
         v.last_mut().unwrap().fixed = fixed;
     }
 
+    v
+}
+
+/// Jumps, calls and register jumps.
+fn jump_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Jumps.
     v.push(single(
         "j forward".into(),
@@ -344,6 +409,7 @@ pub fn all() -> Vec<Program> {
             (CALLEE, callee.clone()),
         ],
         fixed: vec![],
+        jump_targets: vec![],
     });
     v.push(Program {
         name: "jalr through a register".into(),
@@ -362,13 +428,42 @@ pub fn all() -> Vec<Program> {
             (CALLEE, callee.clone()),
         ],
         fixed: vec![(8, CALLEE)],
+        jump_targets: vec![],
     });
+    // A register jump to a case block inside the function, as a jump
+    // table's `jr` makes. $9 picks case 0 or 1 from the random $4.
+    let mut table_jump = single(
+        "jr to a jump table case".into(),
+        vec![
+            itype(0x0C, 4, 9, 1),
+            sll(9, 9, 3),
+            itype(0x0F, 0, 10, (CODE >> 16) as i32),
+            itype(0x0D, 10, 10, (CODE & 0xFFFF) as i32 + 0x20),
+            addu(10, 10, 9),
+            jr(10),
+            addiu(2, 0, 7),
+            addiu(2, 0, 99),
+            jr(RA),
+            addiu(3, 0, 1),
+            jr(RA),
+            addiu(3, 0, 2),
+        ],
+    );
+    table_jump.jump_targets = vec![CODE + 0x20, CODE + 0x28];
+    v.push(table_jump);
     v.push(Program {
         name: "j as a tail call".into(),
         funcs: vec![(CODE, vec![j(CALLEE), addiu(2, 0, 2)]), (CALLEE, callee)],
         fixed: vec![],
+        jump_targets: vec![],
     });
 
+    v
+}
+
+/// Floating point.
+fn float_programs() -> Vec<Program> {
+    let mut v = Vec::new();
     // Floating point. Doubles use even registers (odd ones are undefined
     // for doubles when FR is clear); singles also use odd registers.
     let arith = [

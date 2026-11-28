@@ -16,11 +16,12 @@ fn main() {
     let mut table =
         String::from("pub static PROGRAMS: &[(&str, fn(&mut ::n64rusty_runtime::Ctx))] = &[\n");
     for (n, p) in programs::all().iter().enumerate() {
-        let funcs: Vec<_> = p
+        let mut funcs: Vec<_> = p
             .funcs
             .iter()
             .map(|(addr, words)| n64rusty_translator::Function::new(*addr, words.clone()))
             .collect();
+        funcs[0].jump_targets = p.jump_targets.clone();
         let src = n64rusty_translator::translate_module(&funcs)
             .unwrap_or_else(|e| panic!("translating {}: {e}", p.name));
         writeln!(out, "pub mod p{n} {{\n{src}}}\n").unwrap();

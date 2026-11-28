@@ -57,6 +57,31 @@ pub struct Discovery {
 /// the same function rather than a tail call.
 const INTRA_JUMP_LIMIT: u32 = 0x4000;
 
+/// How many words before a `jr` its table load (`lw`) may be.
+const JUMP_TABLE_LOOKBACK: u32 = 16;
+/// How many words before the table load its `lui` and bound check may be.
+const BOUND_LOOKBACK: u32 = 32;
+/// Entries read from a table with no bound check found, and the most read
+/// from any table: real tables are far smaller, and reading stops at the
+/// first entry that is not code anyway.
+const DEFAULT_TABLE_LEN: u32 = 1024;
+const MAX_TABLE_LEN: u32 = 4096;
+/// With no bound check, entries this far or more past the function start
+/// end the table: they are the data after it, not cases.
+const UNBOUNDED_TARGET_SPAN: u32 = 0x1_0000;
+
+/// ROM bytes before this are the header and boot code, never a segment.
+const ROM_BOOT_END: u32 = 0x1000;
+/// Longest ROM range taken as one code segment.
+const MAX_SEGMENT_LEN: u32 = 0x10_0000;
+/// KSEG0 over 8 MiB of RAM: where a segment's load address must be.
+const RAM_WINDOW: std::ops::Range<u32> = 0x8000_0000..0x8080_0000;
+/// Of a segment's calls into itself, at least this many in ten must land
+/// on function starts for the load address to count.
+const CONFIRMED_CALLS_IN_TEN: u32 = 9;
+/// Addresses inside itself code with no such calls must build.
+const MIN_OWN_POINTERS: usize = 2;
+
 struct Explored {
     end: u32,
     calls: Vec<u32>,
@@ -223,7 +248,7 @@ fn jump_table(img: &Image, a: u32, rx: u8, s: u32) -> Vec<u32> {
             break (i.rs, i.simm() as u32);
         }
         k += 1;
-        if k > 16 {
+        if k > JUMP_TABLE_LOOKBACK {
             return vec![];
         }
     };
@@ -232,7 +257,7 @@ fn jump_table(img: &Image, a: u32, rx: u8, s: u32) -> Vec<u32> {
     // The index the `addu` adds to the base, then the register it was
     // scaled from, found walking back.
     let mut index: Vec<u8> = Vec::new();
-    for k in k + 1..k + 32 {
+    for k in k + 1..k + BOUND_LOOKBACK {
         let Some(i) = back(k) else { break };
         if hi.is_none() && i.op == Op::Lui && i.rt == base {
             hi = Some((i.uimm() as u32) << 16);
@@ -252,13 +277,13 @@ fn jump_table(img: &Image, a: u32, rx: u8, s: u32) -> Vec<u32> {
     }
     let Some(hi) = hi else { return vec![] };
     let table = hi.wrapping_add(lo);
-    let limit = count.unwrap_or(1024).min(4096);
+    let limit = count.unwrap_or(DEFAULT_TABLE_LEN).min(MAX_TABLE_LEN);
     let mut out = Vec::new();
     for n in 0..limit {
         let Some(e) = img.word(table.wrapping_add(4 * n)) else {
             break;
         };
-        if !img.contains(e) || e < s || (count.is_none() && e - s >= 0x1_0000) {
+        if !img.contains(e) || e < s || (count.is_none() && e - s >= UNBOUNDED_TARGET_SPAN) {
             break;
         }
         out.push(e);
@@ -360,49 +385,21 @@ pub fn overlay_table(rom: &[u8]) -> Vec<(u32, u32, u32)> {
     let mut tried = HashSet::new();
     for w in words.windows(5) {
         let (s, e) = (w[0], w[1]);
-        if s < 0x1000 || s % 4 != 0 || e <= s || e > rom_len || e - s > 0x10_0000 {
+        if s < ROM_BOOT_END || s % 4 != 0 || e <= s || e > rom_len || e - s > MAX_SEGMENT_LEN {
             continue;
         }
         let code = &words[s as usize / 4..e as usize / 4];
         for &ram in &w[2..5] {
-            if !(0x8000_0000..0x8080_0000).contains(&ram) || ram % 4 != 0 || !tried.insert((s, ram))
-            {
+            if !RAM_WINDOW.contains(&ram) || ram % 4 != 0 || !tried.insert((s, ram)) {
                 continue;
             }
-            let at = |k: usize| ram.wrapping_add(4 * k as u32);
-            // The first word after each return and any padding after it.
-            let mut starts = HashSet::from([ram]);
-            let mut k = 0;
-            while k < code.len() {
-                if code[k] == JR_RA {
-                    k += 2;
-                    while k < code.len() && code[k] == 0 {
-                        k += 1;
-                    }
-                    starts.insert(at(k));
-                } else {
-                    k += 1;
-                }
-            }
-            let (mut inside, mut good) = (0, 0);
-            for &c in code.iter().filter(|&&c| c >> 26 == 3) {
-                let t = (ram & 0xF000_0000) | (c & 0x03FF_FFFF) << 2;
-                if t >= ram && t - ram < e - s {
-                    inside += 1;
-                    good += starts.contains(&t) as u32;
-                }
-            }
+            let starts = return_starts(code, ram);
+            let (inside, good) = call_score(code, ram, e - s, &starts);
+            let by_calls = good > 0 && good * 10 >= inside * CONFIRMED_CALLS_IN_TEN;
             // Code with no calls into itself (leaf functions reached through
             // pointers) still builds addresses inside itself.
-            let own_pointers = code
-                .windows(2)
-                .filter(|p| p[0] >> 26 == 0x0F && p[1] >> 26 == 0x09)
-                .filter(|p| (p[0] >> 16) & 31 == (p[1] >> 21) & 31)
-                .map(|p| (p[0] << 16).wrapping_add(p[1] as u16 as i16 as u32))
-                .filter(|&v| v >= ram && v - ram < e - s)
-                .count();
-            let by_calls = good > 0 && good * 10 >= inside * 9;
-            if by_calls || (inside == 0 && own_pointers >= 2) {
+            if by_calls || (inside == 0 && own_pointer_count(code, ram, e - s) >= MIN_OWN_POINTERS)
+            {
                 found.entry((s, e)).or_default().push((ram, by_calls));
                 // The load address comes first; later words are often the
                 // same code's section addresses, which would also pass.
@@ -424,6 +421,60 @@ pub fn overlay_table(rom: &[u8]) -> Vec<(u32, u32, u32)> {
         out.extend(rams.into_iter().map(|ram| (s, ram, e - s)));
     }
     out
+}
+
+/// Where functions start in `code` loaded at `ram`: its first word, and the
+/// first word after each return and any padding after it.
+fn return_starts(code: &[u32], ram: u32) -> HashSet<u32> {
+    let mut starts = HashSet::from([ram]);
+    let mut k = 0;
+    while k < code.len() {
+        if code[k] == JR_RA {
+            k += 2;
+            while k < code.len() && code[k] == 0 {
+                k += 1;
+            }
+            starts.insert(ram.wrapping_add(4 * k as u32));
+        } else {
+            k += 1;
+        }
+    }
+    starts
+}
+
+/// The `jal`s in `code` loaded at `ram` that call into its `len` bytes, and
+/// how many of those land on one of `starts`.
+fn call_score(code: &[u32], ram: u32, len: u32, starts: &HashSet<u32>) -> (u32, u32) {
+    let (mut inside, mut good) = (0, 0);
+    for i in code.iter().map(|&c| Inst::decode(c)) {
+        if i.op != Op::Jal {
+            continue;
+        }
+        // Every word of a segment in the RAM window shares one 256 MiB region.
+        let t = i.jump_target(ram);
+        if t >= ram && t - ram < len {
+            inside += 1;
+            good += u32::from(starts.contains(&t));
+        }
+    }
+    (inside, good)
+}
+
+/// How many `lui`/`addiu` pairs on one register in `code` loaded at `ram`
+/// build an address inside its `len` bytes.
+fn own_pointer_count(code: &[u32], ram: u32, len: u32) -> usize {
+    code.windows(2)
+        .filter_map(|p| {
+            let hi = Inst::decode(p[0]);
+            if hi.op != Op::Lui {
+                return None;
+            }
+            let lo = Inst::decode(p[1]);
+            (lo.op == Op::Addiu && lo.rs == hi.rt)
+                .then(|| (u32::from(hi.uimm()) << 16).wrapping_add(lo.simm() as u32))
+        })
+        .filter(|&v| v >= ram && v - ram < len)
+        .count()
 }
 
 /// Words anywhere in the image that point inside it at something that starts
@@ -882,6 +933,37 @@ mod tests {
         assert_eq!(d.jump_tables, 1);
         assert_eq!(d.functions[0].jump_targets, vec![BASE + 28, BASE + 36]);
         assert_eq!(d.functions[0].words.len(), 11);
+    }
+
+    #[test]
+    fn an_unbounded_jump_table_stops_at_the_target_span() {
+        // As resolves_a_jump_table with no sltiu: lui, sll, addu, lw, jr, nop,
+        // then the table. Its third entry is the last word inside the span,
+        // its fourth the first past it.
+        let table = BASE + 24;
+        let mut words = vec![
+            0x3C08_0000 | (table >> 16),
+            0x0004_4880,
+            0x0109_4021,
+            0x8D0A_0000 | (table & 0xFFFF),
+            0x0140_0008,
+            NOP,
+            BASE,
+            BASE + 4,
+            BASE + UNBOUNDED_TARGET_SPAN - 4,
+            BASE + UNBOUNDED_TARGET_SPAN,
+            BASE + 8,
+        ];
+        words.resize((UNBOUNDED_TARGET_SPAN / 4 + 1) as usize, NOP);
+        let bytes = image(&words);
+        let img = Image {
+            base: BASE,
+            bytes: &bytes,
+        };
+        assert_eq!(
+            jump_table(&img, BASE + 16, 10, BASE),
+            [BASE, BASE + 4, BASE + UNBOUNDED_TARGET_SPAN - 4]
+        );
     }
 
     #[test]

@@ -42,6 +42,16 @@ pub(crate) fn direct(vaddr: u32) -> bool {
 /// here). Addresses below it but past the RAM installed are no memory.
 const RDRAM_WINDOW_END: usize = 0x03F0_0000;
 
+/// RSP data and instruction memory: first and last physical byte.
+const SP_MEM: usize = 0x0400_0000;
+const SP_MEM_END: usize = 0x0400_1FFF;
+/// Physical address of the RSP status register.
+const SP_STATUS: usize = 0x0404_0010;
+/// Physical address of the cartridge ROM on the PI bus.
+const CART_ROM: usize = 0x1000_0000;
+/// Last physical byte of the cartridge ROM window.
+const CART_ROM_END: usize = 0x1FBF_FFFF;
+
 /// Physical address of the flash chip's status (read) on the PI bus.
 const FLASH_STATUS: usize = 0x0800_0000;
 /// Physical address of the flash chip's command register (write).
@@ -93,42 +103,63 @@ impl Flash {
     /// Bits of a command word that hold the page number.
     const PAGE_MASK: u32 = 0xFFFF;
 
+    /// Command bytes (the top byte of a command word): select the sector
+    /// erase of a page, select the chip erase, start the selected erase,
+    /// and program the page buffer to a page.
+    const CMD_SECTOR_ERASE: u8 = 0x4B;
+    const CMD_CHIP_ERASE: u8 = 0x3C;
+    const CMD_ERASE_START: u8 = 0x78;
+    const CMD_PROGRAM: u8 = 0xA5;
+    /// Mode command bytes: read the status, read the id, read the array,
+    /// and fill the page buffer.
+    const MODE_STATUS: u8 = 0xD2;
+    const MODE_ID: u8 = 0xE1;
+    const MODE_READ: u8 = 0xF0;
+    const MODE_PAGE_BUFFER: u8 = 0xB4;
+    /// Status bytes once an erase or a page program is done (what libultra
+    /// polls for).
+    const STATUS_ERASE_DONE: u8 = 0x08;
+    const STATUS_PROGRAM_DONE: u8 = 0x04;
+
     fn command(&mut self, w: u32) {
         self.used = true;
         let page = (w & Self::PAGE_MASK) as usize * Self::PAGE_LEN;
-        match w >> 24 {
-            0x4B => {
+        match (w >> 24) as u8 {
+            Self::CMD_SECTOR_ERASE => {
                 self.erase = if page < Self::SIZE {
                     // The part (and libultra osFlashSectorErase) clears the whole sector holding the page.
                     (page - page % Self::SECTOR_LEN, Self::SECTOR_LEN)
                 } else {
-                    // Nothing to erase, so the next 0x78 changes no bytes.
+                    // Nothing to erase, so the next erase start changes no bytes.
                     flash_past_end("sector erase", page, Self::SECTOR_LEN);
                     (0, 0)
                 }
             }
-            0x3C => self.erase = (0, Self::SIZE),
-            0x78 => {
+            Self::CMD_CHIP_ERASE => self.erase = (0, Self::SIZE),
+            Self::CMD_ERASE_START => {
                 let (offset, len) = self.erase;
                 self.ops.push(FlashOp::Erase { offset, len });
-                self.status = 0x08;
+                self.status = Self::STATUS_ERASE_DONE;
             }
-            0xA5 => {
+            Self::CMD_PROGRAM => {
                 if fits(page, Self::PAGE_LEN) {
                     self.ops.push(FlashOp::Program { offset: page });
                 } else {
                     flash_past_end("page program", page, Self::PAGE_LEN);
                 }
                 // Status still reads as done, so a game polling it does not hang.
-                self.status = 0x04;
+                self.status = Self::STATUS_PROGRAM_DONE;
             }
-            m => self.mode = m as u8,
+            m @ (Self::MODE_STATUS | Self::MODE_ID | Self::MODE_READ | Self::MODE_PAGE_BUFFER) => {
+                self.mode = m
+            }
+            _ => flash_unknown_command(w),
         }
     }
 
     /// The word read at the status address: the status, or the id.
     fn word(&self, k: usize) -> u32 {
-        let w = if self.mode == 0xE1 {
+        let w = if self.mode == Self::MODE_ID {
             Self::ID
         } else {
             [0x11, 0x11, 0x80, self.status, 0x11, 0x11, 0x80, self.status]
@@ -150,6 +181,13 @@ fn flash_past_end(what: &str, offset: usize, len: usize) {
         "warning: flash {what} at {offset:#x}+{len:#x} is past the {:#x}-byte chip, ignored",
         Flash::SIZE
     );
+}
+
+/// Warns about a flash command word whose top byte is no known command; it
+/// is ignored, so the chip keeps its mode and status.
+#[cold]
+fn flash_unknown_command(w: u32) {
+    eprintln!("warning: unknown flash command {w:#010x}, ignored");
 }
 
 /// Guest RAM, stored big-endian as on the console.
@@ -238,7 +276,10 @@ impl Memory {
     #[inline(never)]
     fn mapped(&self, vaddr: u32) -> u32 {
         self.page(vaddr)
-            .map_or(vaddr, |(base, _, phys)| KSEG0 | (phys + (vaddr - base)))
+            // The frame comes from the guest's EntryLo, so the sum may wrap.
+            .map_or(vaddr, |(base, _, phys)| {
+                KSEG0 | phys.wrapping_add(vaddr - base)
+            })
     }
 
     /// The TLB page that covers `vaddr`, if any; the one that matched last
@@ -282,16 +323,16 @@ impl Memory {
         for (k, b) in out.iter_mut().enumerate() {
             let a = p + k;
             *b = match a {
-                0x0400_0000..=0x0400_1FFF => io.sp_mem[a - 0x0400_0000],
+                SP_MEM..=SP_MEM_END => io.sp_mem[a - SP_MEM],
                 FLASH_STATUS..=0x0800_0007 if io.flash.used => {
                     let w = io.flash.word((a - FLASH_STATUS) / 4);
                     (w >> (8 * (3 - (a & 3)))) as u8
                 }
-                0x1000_0000..=0x1FBF_FFFF => io.rom.get(a - 0x1000_0000).copied().unwrap_or(0),
+                CART_ROM..=CART_ROM_END => io.rom.get(a - CART_ROM).copied().unwrap_or(0),
                 // SP_STATUS: HALT. Each RSP task is done at once, so the RSP
                 // is always idle; what the game wrote there are set/clear
                 // commands, not the status.
-                0x0404_0010..=0x0404_0013 => u8::from(a == 0x0404_0013),
+                SP_STATUS..=0x0404_0013 => u8::from(a == SP_STATUS + 3),
                 _ => {
                     let w = io.regs.get(&(a as u32 & !3)).copied().unwrap_or(0);
                     (w >> (8 * (3 - (a & 3)))) as u8
@@ -331,11 +372,11 @@ impl Memory {
         for (k, &b) in data.iter().enumerate() {
             let a = p + k;
             match a {
-                0x0400_0000..=0x0400_1FFF => io.sp_mem[a - 0x0400_0000] = b,
+                SP_MEM..=SP_MEM_END => io.sp_mem[a - SP_MEM] = b,
                 // PI_STATUS: a write resets or clears the interrupt; it
                 // reads as idle, since copies are done at once.
                 0x0460_0010..=0x0460_0013 => {}
-                0x1000_0000..=0x1FBF_FFFF => {}
+                CART_ROM..=CART_ROM_END => {}
                 _ => {
                     let w = io.regs.entry(a as u32 & !3).or_insert(0);
                     let sh = 8 * (3 - (a & 3));
@@ -502,9 +543,6 @@ impl Memory {
         self.write_u64(a & !7, (d & !mask) | (v << sh));
     }
 }
-
-/// Physical address of the cartridge ROM on the PI bus.
-const CART_ROM: usize = 0x1000_0000;
 
 /// A PI copy of `n` bytes from physical cartridge address `cart` to RAM
 /// offset `ram`. Only the cartridge ROM is modelled, so a copy from another
@@ -811,14 +849,14 @@ mod tests {
         ram().read_u32(0x8000_0002);
     }
 
-    /// Flash command words: chip erase select, erase start, status mode,
-    /// sector erase select (page in the low bits).
-    const FLASH_CHIP_ERASE: u32 = 0x3C00_0000;
-    const FLASH_ERASE_START: u32 = 0x7800_0000;
-    const FLASH_STATUS_MODE: u32 = 0xD200_0000;
-    const FLASH_SECTOR_ERASE: u32 = 0x4B00_0000;
-    /// Status byte once an erase is done (what libultra osFlashAllErase checks).
-    const FLASH_ERASE_DONE: u8 = 0x08;
+    /// The flash command word with command byte `op` (page bits clear).
+    const fn flash_word(op: u8) -> u32 {
+        (op as u32) << 24
+    }
+
+    const FLASH_CHIP_ERASE: u32 = flash_word(Flash::CMD_CHIP_ERASE);
+    const FLASH_ERASE_START: u32 = flash_word(Flash::CMD_ERASE_START);
+    const FLASH_ERASE_DONE: u8 = Flash::STATUS_ERASE_DONE;
 
     fn io() -> Io {
         rom_io(vec![])
@@ -831,7 +869,7 @@ mod tests {
         m.set_io(io());
         m.write_u32(0xA801_0000, FLASH_CHIP_ERASE);
         m.write_u32(0xA801_0000, FLASH_ERASE_START);
-        m.write_u32(0xA801_0000, FLASH_STATUS_MODE);
+        m.write_u32(0xA801_0000, flash_word(Flash::MODE_STATUS));
         assert_eq!(
             m.read_u32(0xA800_0000),
             0x1111_8000 | u32::from(FLASH_ERASE_DONE)
@@ -849,7 +887,7 @@ mod tests {
     #[test]
     fn flash_chip_erase_replaces_an_earlier_sector_erase_select() {
         let mut f = Flash::default();
-        f.command(FLASH_SECTOR_ERASE | 0x80);
+        f.command(flash_word(Flash::CMD_SECTOR_ERASE) | 0x80);
         f.command(FLASH_CHIP_ERASE);
         f.command(FLASH_ERASE_START);
         assert_eq!(f.status, FLASH_ERASE_DONE);
@@ -910,5 +948,27 @@ mod tests {
         m.set_io(io());
         assert_ne!(u32::from(m.read_u8(SP_STATUS + 3)) & SP_STATUS_HALT, 0);
         assert_eq!(m.read_u8(SP_STATUS), 0);
+    }
+
+    #[test]
+    fn flash_ignores_an_unknown_command_and_keeps_its_mode() {
+        let mut f = Flash::default();
+        f.command(flash_word(Flash::MODE_ID));
+        f.command(0x1234_0000);
+        assert_eq!(f.mode, Flash::MODE_ID);
+        assert_eq!(
+            f.word(0),
+            u32::from_be_bytes(Flash::ID[..4].try_into().unwrap())
+        );
+        assert!(f.ops.is_empty());
+    }
+
+    #[test]
+    fn tlb_page_with_a_frame_near_the_top_wraps_instead_of_overflowing() {
+        // A guest EntryLo can name a frame whose base plus the offset is
+        // past 4 GiB; the sum wraps and the caller masks it.
+        let mut m = ram();
+        m.set_map(vec![(0x0000_0000, 0x1_0000, 0xFFFF_F000)]);
+        assert_eq!(m.kseg0(0x2000), KSEG0 | 0x1000);
     }
 }

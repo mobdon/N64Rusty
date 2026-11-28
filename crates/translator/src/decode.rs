@@ -104,8 +104,7 @@ pub enum Op {
     Cache,
     Ld,
     Sd,
-    // COP1 condition branches. Decoded so that blocks and delay slots are
-    // laid out correctly; the condition itself is not implemented yet.
+    // COP1 condition branches (on FCR31's compare bit).
     Bc1f,
     Bc1t,
     Bc1fl,

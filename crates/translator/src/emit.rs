@@ -572,4 +572,28 @@ mod tests {
         assert_eq!(e.addr, BASE + 8);
         assert_eq!(e.msg, "delay slot is past the function end");
     }
+
+    #[test]
+    fn a_register_jump_is_dispatched_to_its_case_block_or_out() {
+        // jr $t2 ; nop ; then two cases, each jr $ra ; nop.
+        let mut f = Function::new(BASE, vec![0x0140_0008, NOP, JR_RA, NOP, JR_RA, NOP]);
+        f.jump_targets = vec![BASE + 8, BASE + 16];
+        assert_eq!(starts(&f), [BASE, BASE + 8, BASE + 16]);
+        let src = function(&f).unwrap();
+        assert!(src.contains("pc = target; continue;"), "{src}");
+        for case in ["0x80001008 => {", "0x80001010 => {"] {
+            assert!(src.contains(case), "{case} in {src}");
+        }
+        // Any other pc: a call when it is outside the function, and
+        // bad_pc when it is inside but not a block start.
+        let default = &src[src.find("_ => {").unwrap()..];
+        let outside = default
+            .find("if pc < 0x80001000 || pc >= 0x80001018 {")
+            .unwrap();
+        let call = default.find("ctx.call(pc);").unwrap();
+        let bad = default
+            .find("::bad_pc(0x80001000, pc);")
+            .unwrap_or_else(|| panic!("{default}"));
+        assert!(outside < call && call < bad, "{default}");
+    }
 }
